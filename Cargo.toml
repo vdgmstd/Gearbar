@@ -22,13 +22,13 @@ name = "GearBar"
 path = "src/main.rs"
 
 [dependencies.windows-future]
-version = "0.3.2"
+version = "0.101.0"
 
 [dependencies.serde_json]
 version = "1.0"
 
 [dependencies.windows]
-version = "0.62.2"
+version = "0.101.0"
 features = [
   "Win32_Foundation",
   "Win32_Globalization",
