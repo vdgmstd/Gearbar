@@ -1,0 +1,132 @@
+name: Release
+
+# Publishes a GitHub release when a version tag (vX.Y.Z) is pushed from master.
+# Release notes come from the matching section of CHANGELOG.md.
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)publish, e.g. v1.4.7"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.1"
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    name: Build & publish
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Check tag matches Cargo.toml and VERSION
+        shell: bash
+        run: |
+          version="${TAG#v}"
+          cargo_version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          file_version=$(tr -d '[:space:]' < VERSION)
+          echo "tag=$version cargo=$cargo_version VERSION=$file_version"
+          if [ "$version" != "$cargo_version" ] || [ "$version" != "$file_version" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml ($cargo_version) / VERSION ($file_version)"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: cargo test --locked --release
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Build installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y | Out-Host
+            $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          }
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
+
+      - name: Write and verify SHA256.txt
+        shell: powershell
+        run: |
+          .\scripts\write-sha256-manifest.ps1 -ArtifactDir .\target\release
+          .\scripts\verify-sha256-manifest.ps1 -ArtifactDir .\target\release
+
+      - name: Collect assets
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/GearBar-Setup.exe dist/
+          cp target/release/GearBar.exe dist/
+          cp target/release/SHA256.txt dist/
+          (cd dist && sha256sum -c SHA256.txt)
+
+      - name: Release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for [$VERSION]"
+            exit 1
+          fi
+          {
+            echo
+            echo "---"
+            echo
+            echo "### Downloads"
+            echo
+            echo "| File | Description |"
+            echo "|---|---|"
+            echo "| \`GearBar-Setup.exe\` | Installer (per-user, no admin rights, Start with Windows) |"
+            echo "| \`GearBar.exe\` | Portable single executable |"
+            echo "| \`SHA256.txt\` | Checksums (\`sha256sum -c SHA256.txt\`) |"
+            echo
+            echo "**SHA-256**"
+            echo
+            echo '```'
+            cat dist/SHA256.txt
+            echo '```'
+          } >> notes.md
+          cat notes.md
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: GearBar ${{ env.TAG }}
+          body_path: notes.md
+          make_latest: "true"
+          fail_on_unmatched_files: true
+          files: |
+            dist/GearBar-Setup.exe
+            dist/GearBar.exe
+            dist/SHA256.txt

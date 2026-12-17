@@ -1,0 +1,42 @@
+# ── Rust build output ───────────────────────────────────────────────
+/target/
+/tools/*/target/
+**/*.rs.bk
+*.pdb
+
+# ── Release artifacts produced locally (CI publishes these) ────────
+/dist/
+*.zip
+GearBar-Setup*.exe
+SHA256.txt
+
+# ── Local scratch / debug output ───────────────────────────────────
+*.log
+*.bmp
+.rust-*/
+.rust-*.txt
+/render/
+preview.png
+
+# ── Private notes ───────────────────────────────────────────────────
+Roadmap.md
+
+# ── Editors / tools ─────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*~
+.claude/
+CLAUDE.local.md
+
+# ── OS files ────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+
+# ── Secrets ─────────────────────────────────────────────────────────
+.env
+.env.*
+*.pfx
+*.p12

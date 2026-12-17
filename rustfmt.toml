@@ -1,0 +1,5 @@
+# Stable rustfmt options only (checked in CI with `cargo fmt --check`).
+style_edition = "2024"
+max_width = 140
+use_small_heuristics = "Max"
+newline_style = "Unix"

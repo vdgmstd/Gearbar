@@ -1,0 +1,11 @@
+# Normalize line endings: LF in the repository and in every checkout (rustfmt expects LF).
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.ps1 text eol=crlf
+*.iss text eol=crlf
+
+# Binary assets.
+*.ico binary
+*.png binary
+*.exe binary

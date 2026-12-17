@@ -1,0 +1,87 @@
+GearBar
+Copyright (C) 2026 coldestheart <https://github.com/coldestheart>
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See the LICENSE file for the full text.
+
+When you redistribute GearBar or a modified version of it, keep this notice and
+the copyright line above, and credit the original author (coldestheart) and the
+original repository: https://github.com/vdgmstd/Gearbar
+
+-------------------------------------------------------------------------------
+Device protocol references
+-------------------------------------------------------------------------------
+
+GearBar talks to each device with its own Rust implementation. The packet
+formats, report IDs and battery curves were learned from public documentation
+and open-source projects; each driver in src/drivers/ names its sources in its
+header comment. GearBar is grateful to these projects and their authors:
+
+  - https://github.com/17iii/eweadn-battery-tray
+  - https://github.com/AeonArcHQ/omarchy-delux-m900
+  - https://github.com/Aiacos/ajazz-control-center
+  - https://github.com/alexfrih/mchose-linux
+  - https://github.com/B1Chat/BatteryWatch
+  - https://github.com/charlietran/scapectl
+  - https://github.com/daeoxide/attackshark-battery-windows
+  - https://github.com/Dankestrick/OmaKraken
+  - https://github.com/davidsantanaalves/HyperBatteryMonitor
+  - https://github.com/deddroid/ak820-rs
+  - https://github.com/deddroid/logitech-g435-battery
+  - https://github.com/deepan-alve/womier-l65-linux
+  - https://github.com/DillanCidral/Joule
+  - https://github.com/donglover69/sonix-keyboard-studio
+  - https://github.com/geekyshubham/lark-flow-bridge
+  - https://github.com/gleyssonsc/g321-studio
+  - https://github.com/gtun/KeychronNapeBatteryWidget
+  - https://github.com/GuacamoleGH/HyperX-Battery-Tray
+  - https://github.com/HeyOkay/HaloBattery
+  - https://github.com/HifumiDaisuki01/MchoseBatteryTray
+  - https://github.com/IgnacioBarb/zowie-battery-tray
+  - https://github.com/immortalbob/razer-peripherals-protocol
+  - https://github.com/itayavra/batterywatch
+  - https://github.com/Janlhin/Endgame_Gear_Web_Configurator
+  - https://github.com/jimm0thy/pelta-control
+  - https://github.com/JoaoKSS/MCHOSE_v9_PRO_Controller
+  - https://github.com/johanneszab/vole
+  - https://github.com/jordan-lee-code/yunzii-applet
+  - https://github.com/Jstdi001/MCHOSE-Monitor
+  - https://github.com/kondinskis/hyperx-cloud-flight
+  - https://github.com/ky0209/NapeBar
+  - https://github.com/late-autumn-gif/mousedock
+  - https://github.com/LennardKittner/HyperHeadset
+  - https://github.com/matej-basic/blackshark-battery
+  - https://github.com/mehdibouchami/razer-barracuda-x-battery
+  - https://github.com/MoFeng2223/BrimDeck
+  - https://github.com/nightdevx/barracuda-x-battery
+  - https://github.com/nvalis/nape_pro
+  - https://github.com/oitsukiii/betop-battery
+  - https://github.com/OpenMouse-Project/mouse-protocol
+  - https://github.com/OZX-OG/hyperx-battery-logger
+  - https://github.com/pixelinterest/AS-R11Ultra-Battery-Tray
+  - https://github.com/PMarinov1994/ngenuity-linux-cli
+  - https://github.com/portyporty/g435-battery-percentage
+  - https://github.com/pwr-Solaar/Solaar
+  - https://github.com/PyFlat/Device-Battery-Info
+  - https://github.com/Qehbr/m913-ctl
+  - https://github.com/qu1ncky/BatteryTray
+  - https://github.com/qwr79/mouse-battery
+  - https://github.com/RGBLizard/razer-kraken-v4-pro-linux
+  - https://github.com/S1berla/vxe-r1-pro-max-battery
+  - https://github.com/Sapd/HeadsetControl
+  - https://github.com/seerge/g-helper
+  - https://github.com/srn/hyperx-cloud-flight-wireless
+  - https://github.com/symNistaken/TaskbarVitals
+  - https://github.com/tuttizpro218/t20-battery
+  - https://github.com/usharik/ak820-studio
+  - https://github.com/ushineko/sanshoku
+  - https://github.com/werquess/ajazz-aj139-macos
+  - https://github.com/WilsonMerlo/BatteryTray
+  - https://github.com/wushuai0802/myfinder-device-battery
+
+All product names, trademarks and registered trademarks mentioned in GearBar and
+its documentation belong to their respective owners and are used only to
+identify compatible hardware. GearBar is not affiliated with or endorsed by any
+device manufacturer.
