@@ -52,7 +52,15 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test --locked --release
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --locked --release 2>&1 | tee test.log; then
+            # Surface the failing tests as one annotation (visible on the run page and in PRs).
+            msg=$(grep -E -- '^---- |panicked at|FAILED|^  left|^ right|^failures:|error(\[|:)' test.log | head -80 | sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g')
+            echo "::error title=cargo test failed::${msg}"
+            exit 1
+          fi
 
       - name: Build
         run: cargo build --locked --release
