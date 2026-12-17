@@ -735,6 +735,12 @@ fn content_height(readings: &[DeviceStatus], audio: &HashMap<String, DeviceAudio
 /// The flyout's size; taller while the icon picker needs more room than the list gives it, but
 /// never taller than the screen: the device list scrolls then.
 fn flyout_size(anchor: POINT, readings: &[DeviceStatus], audio: &HashMap<String, DeviceAudio>) -> (i32, i32) {
+    let (width, height) = natural_size(anchor, readings, audio);
+    (width, height.min(max_flyout_height(anchor)))
+}
+
+/// The flyout's size with all of its content shown, before it is fitted to the monitor.
+fn natural_size(anchor: POINT, readings: &[DeviceStatus], audio: &HashMap<String, DeviceAudio>) -> (i32, i32) {
     let width = content_width(anchor, readings, audio);
     let mut height = content_height(readings, audio);
     if let Some(top) = picker_key().and_then(|key| row_top_of(readings, audio, &key)) {
@@ -742,7 +748,7 @@ fn flyout_size(anchor: POINT, readings: &[DeviceStatus], audio: &HashMap<String,
         let card = picker_card_height(width);
         height = height.max(picker_top(plate, card, height) + card + s(PAIR_GAP));
     }
-    (width, height.min(max_flyout_height(anchor)))
+    (width, height)
 }
 
 /// The tallest the flyout gets: its monitor's work area, less the margins around popups.
@@ -6536,7 +6542,7 @@ mod tests {
         view.readings = grouped(&view.readings);
         let folded = content_height(&view.readings, &view.audio);
         OFFLINE_OPEN.set(true);
-        let (width, height) = flyout_size(POINT { x: 0, y: 0 }, &view.readings, &view.audio);
+        let (width, height) = natural_size(POINT { x: 0, y: 0 }, &view.readings, &view.audio);
         assert!(height > folded);
         render_to("flyout-offline-open", width, height, |memory, client| {
             let (hits, _) = render(memory, client, &view);
@@ -6565,7 +6571,8 @@ mod tests {
             PICKER.with(|p| {
                 *p.borrow_mut() = Some(IconPicker { key: key.into(), query: query.into(), edit: HWND::default(), font: HFONT::default() })
             });
-            let (width, height) = flyout_size(POINT { x: 0, y: 0 }, &view.readings, &view.audio);
+            // Every row is laid out, whatever the size of this machine's screen.
+            let (width, height) = natural_size(POINT { x: 0, y: 0 }, &view.readings, &view.audio);
             let tag = format!(
                 "{}-{}{}",
                 key.split(' ').next().unwrap().to_lowercase(),
