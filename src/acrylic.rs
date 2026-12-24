@@ -19,9 +19,9 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBrush, CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_BOUNDS, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{CLSID_D2D1Blend, CLSID_D2D1Flood};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_USE_HOSTBACKDROPBRUSH, DwmGetWindowAttribute, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -30,12 +30,15 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
     GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
 };
 use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, IsWindowVisible, RegisterClassW,
-    SW_HIDE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_NCDESTROY,
-    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, GWL_EXSTYLE, GetClientRect,
+    GetWindowLongPtrW, IsWindowVisible, LWA_ALPHA, OBJID_WINDOW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WM_NCDESTROY,
+    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, GUID, HSTRING, Interface, PCWSTR, Result, h, implement, w};
 use windows_numerics::Vector2;
@@ -190,6 +193,7 @@ pub fn attach(window: HWND) -> bool {
         return true;
     }
     let Some(backing) = create(&compositor, window, light) else { return false };
+    watch_cloaking();
     BACKINGS.with(|backings| backings.borrow_mut().insert(key, backing));
     unsafe {
         let _ = SetWindowSubclass(window, Some(content_proc), SUBCLASS, 0);
@@ -199,6 +203,31 @@ pub fn attach(window: HWND) -> bool {
 }
 
 const SUBCLASS: usize = 0xACB1;
+
+/// Windows hides a window that is on another virtual desktop by cloaking it, without a message to
+/// it. The material belongs to no desktop and would stay on all of them.
+fn watch_cloaking() {
+    thread_local! {
+        static WATCHING: Cell<bool> = const { Cell::new(false) };
+    }
+    unsafe extern "system" fn changed(_: HWINEVENTHOOK, _: u32, window: HWND, object: i32, _: i32, _: u32, _: u32) {
+        if object == OBJID_WINDOW.0 {
+            follow(window);
+        }
+    }
+    if !WATCHING.replace(true) {
+        unsafe {
+            let own = std::process::id();
+            SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(changed), own, 0, WINEVENT_OUTOFCONTEXT);
+        }
+    }
+}
+
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let read = unsafe { DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size_of::<u32>() as u32) };
+    read.is_ok() && cloaked != 0
+}
 
 fn create(compositor: &Compositor, content: HWND, light: bool) -> Option<Backing> {
     unsafe extern "system" fn backing_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -214,9 +243,12 @@ fn create(compositor: &Compositor, content: HWND, light: bool) -> Option<Backing
         };
         RegisterClassW(&class);
         let topmost = WINDOW_EX_STYLE(GetWindowLongPtrW(content, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
-        let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | topmost;
+        // Layered and transparent: clicks go through to whatever is below, other programs too.
+        let through = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | through | topmost;
         let window =
             CreateWindowExW(style, w!("GearBarAcrylic"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None).ok()?;
+        let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
         let made = compose(compositor, window, light);
         if made.is_err() {
             let _ = DestroyWindow(window);
@@ -255,7 +287,7 @@ pub fn follow(content: HWND) {
         return;
     };
     unsafe {
-        if !IsWindowVisible(content).as_bool() {
+        if !IsWindowVisible(content).as_bool() || is_cloaked(content) {
             let _ = ShowWindow(window, SW_HIDE);
             return;
         }
@@ -263,7 +295,8 @@ pub fn follow(content: HWND) {
         if GetClientRect(content, &mut client).is_err() || !ClientToScreen(content, &mut at).as_bool() {
             return;
         }
-        let radius = crate::strip::scaled(CORNER, crate::dpi::effective_for_window(content)) as f32;
+        // As DWM rounds the content's window: by the monitor's own DPI.
+        let radius = CORNER as f32 * GetDpiForWindow(content) as f32 / 96.0;
         let _ = shape.SetSize(Vector2 { X: client.right as f32, Y: client.bottom as f32 });
         let _ = shape.SetCornerRadius(Vector2 { X: radius, Y: radius });
         let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;

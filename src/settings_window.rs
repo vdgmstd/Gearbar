@@ -475,6 +475,8 @@ pub fn refresh_if_open(state: SettingsState) {
     let window = WINDOW.get();
     STATE.with(|st| *st.borrow_mut() = Some(state));
     SCROLL.set(SCROLL.get().min(max_scroll(window)));
+    // The theme may be another one now.
+    fluent::prepare_popup(window);
     unsafe {
         let _ = InvalidateRect(Some(window), None, false);
     }

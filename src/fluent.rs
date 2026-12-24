@@ -171,7 +171,25 @@ fn unblend(rgb: u32, base: u32) -> u32 {
 /// Blit a finished 32-bit top-down DIB (`bits`, `width`×`height`, selected into `memory`) to the
 /// window, translucent over the material where the window has one.
 pub fn present(window: HWND, hdc: HDC, memory: HDC, bits: *mut core::ffi::c_void, width: i32, height: i32) {
+    present_around(window, hdc, memory, bits, width, height, None);
+}
+
+/// [`present`], with the area `solid` left opaque: around a system EDIT, which is opaque too, so
+/// both show the same colour.
+pub fn present_around(window: HWND, hdc: HDC, memory: HDC, bits: *mut core::ffi::c_void, width: i32, height: i32, solid: Option<RECT>) {
+    let area = solid.filter(|_| !bits.is_null()).unwrap_or_default();
+    let (left, right) = (area.left.clamp(0, width), area.right.clamp(0, width));
+    let rows = area.top.clamp(0, height)..area.bottom.clamp(0, height);
+    let row = |y: i32| unsafe {
+        std::slice::from_raw_parts_mut(bits.cast::<u32>().add((y * width + left) as usize), (right - left).max(0) as usize)
+    };
+    let kept: Vec<Vec<u32>> = rows.clone().map(|y| row(y).to_vec()).collect();
     prepare_alpha(window, bits, width, height);
+    for (y, pixels) in rows.zip(kept) {
+        for (to, from) in row(y).iter_mut().zip(pixels) {
+            *to = from | 0xff00_0000;
+        }
+    }
     unsafe {
         let _ = BitBlt(hdc, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY);
     }

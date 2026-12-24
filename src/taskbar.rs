@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -14,6 +14,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::RegisterPowerSettingNotification;
+use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -1033,6 +1035,8 @@ unsafe fn run_window(demo: bool, updated: bool) {
         crate::app_icon::apply_to_window(window);
         CONTROLLER.set(window);
         crate::app_icon::apply_to_window(window);
+        // The battery saver, for `follow_transparency`: a WM_POWERBROADCAST when it is switched.
+        let _ = RegisterPowerSettingNotification(HANDLE(window.0), &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
         sync_tray_icon(window);
         STATE.with(|state| {
             if let Some(state) = state.borrow_mut().as_mut() {
@@ -2225,6 +2229,8 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                 let readings = state.readings.clone();
                 state.do_job(move || Job::Report(support::device_report(readings)));
             });
+            // Its buttons rest while a job runs.
+            crate::settings_window::refresh_if_open(flyout_settings_state());
         }
         12 => {
             let can_install = STATE.with(|state| {
@@ -2236,6 +2242,7 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                 start_update();
             } else {
                 STATE.with(|state| state.borrow_mut().as_mut().unwrap().check_updates(true));
+                crate::settings_window::refresh_if_open(flyout_settings_state());
             }
         }
         30 | 31 => {
@@ -2856,6 +2863,7 @@ fn restore_backup(window: HWND, backup: &Backup) {
     refresh_flyout();
     // Its history is read when it paints.
     chart::refresh_names(&all);
+    chart::repaint_if_open();
     if startup {
         show_notice(window, Notice::with(gearbar::icons::Icon::Check, tr("Copy restored"), backup.date()), 6000);
     } else {
@@ -2871,6 +2879,7 @@ fn start_update() {
             state.install_update(true);
         }
     });
+    crate::settings_window::refresh_if_open(flyout_settings_state());
 }
 
 fn current_displays() -> BTreeSet<String> {

@@ -1351,7 +1351,9 @@ fn paint_placed(window: HWND, view: &View, place: Option<(i32, i32, i32, i32)>) 
         place_search_edit(window);
         sync_tips(window, &tips);
 
-        crate::fluent::present(window, hdc, memory, bits, client.right, client.bottom);
+        // The search box inside its outline, like the EDIT in it.
+        let solid = PICKER_SEARCH.get().map(|r| RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 });
+        crate::fluent::present_around(window, hdc, memory, bits, client.right, client.bottom, solid);
         let _ = ReleaseDC(Some(window), hdc);
         // What is on screen is this frame: drop the repaint the resize asked for.
         let _ = ValidateRect(Some(window), None);
@@ -5784,7 +5786,8 @@ unsafe extern "system" fn themed_dialog_proc(window: HWND, message: u32, wparam:
                 }
                 LRESULT(0)
             }
-            WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize => {
+            // Not a key still held from the dialog before this one (bit 30: it was down already).
+            WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize && lparam.0 & (1 << 30) == 0 => {
                 finish_themed_dialog(window, true);
                 LRESULT(0)
             }

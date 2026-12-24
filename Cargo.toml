@@ -61,6 +61,7 @@ features = [
   "Win32_System_WinRT",
   "Win32_System_SystemInformation",
   "Win32_System_Power",
+  "Win32_System_SystemServices",
   "Win32_System_Ole",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
