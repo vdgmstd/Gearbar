@@ -130,6 +130,23 @@ pub fn snapshot(owners: &[Owner]) -> HashMap<String, DeviceAudio> {
     out
 }
 
+/// Whether each container's hands-free link is up, by container id (upper case, no braces): true
+/// when one of its microphones is active. Windows reads a classic Bluetooth device's battery level
+/// over that link (HFP) only; while it is down (the microphone not allowed, or the device connected
+/// for stereo only) the level Windows keeps is an old one. Containers without a microphone that
+/// Windows knows of are left out.
+pub fn hands_free_up() -> HashMap<String, bool> {
+    hands_free_from(&with_com(|| unsafe { read_endpoints(false) }).unwrap_or_default())
+}
+
+fn hands_free_from(endpoints: &[Endpoint]) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    for e in endpoints.iter().filter(|e| !e.output && !e.container.is_empty() && e.state != DEVICE_STATE_NOTPRESENT.0) {
+        *out.entry(e.container.clone()).or_insert(false) |= e.state == DEVICE_STATE_ACTIVE.0;
+    }
+    out
+}
+
 /// Mutes or unmutes every active endpoint of `flow`. True when at least one changed.
 pub fn set_muted(owner: &Owner, flow: Flow, mute: bool) -> bool {
     with_com(|| unsafe {
@@ -324,6 +341,21 @@ mod tests {
         let wf = owner("bt:{DE5A0D61-FAF6-57D0-A686-C919F633C37D}", None);
         assert!(owns(&wf, "DE5A0D61-FAF6-57D0-A686-C919F633C37D", "{1}.BTHHFENUM\\BTHHFPAUDIO\\B&1D42E826&1&97"));
         assert!(!owns(&wf, "DCF223DC-E412-5016-9F6D-F977CF00C37F", ""));
+    }
+
+    #[test]
+    fn hands_free_is_up_while_a_microphone_is_active() {
+        let mic = |container: &str, state: u32| Endpoint { container: container.into(), state, ..Default::default() };
+        let stereo = Endpoint { output: true, ..mic("A", DEVICE_STATE_ACTIVE.0) };
+        let up = hands_free_from(&[
+            stereo,
+            mic("A", DEVICE_STATE_DISABLED.0), // the hands-free microphone not allowed: stereo only
+            mic("B", DEVICE_STATE_DISABLED.0),
+            mic("B", DEVICE_STATE_ACTIVE.0),
+            mic("C", DEVICE_STATE_NOTPRESENT.0), // only remembered: nothing known
+            mic("", DEVICE_STATE_ACTIVE.0),
+        ]);
+        assert_eq!(up, HashMap::from([("A".to_string(), false), ("B".to_string(), true)]));
     }
 
     #[test]

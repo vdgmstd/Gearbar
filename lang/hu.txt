@@ -466,3 +466,5 @@ For the wave and the scenes = A hullámhoz és a jelenetekhez
 Key presses = Leütések
 Keys flare up when you press them. GearBar does not store what you type. = A billentyűk lenyomáskor felvillannak. A GearBar nem tárolja, amit gépel.
 The scene's own colours = A jelenet saját színei
+Level unknown: microphone is off = Töltöttség ismeretlen: mikrofon kikapcsolva
+waiting for battery level = várakozás a töltöttségre

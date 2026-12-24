@@ -466,3 +466,5 @@ For the wave and the scenes = Untuk gelombang dan suasana
 Key presses = Ketikan
 Keys flare up when you press them. GearBar does not store what you type. = Tombol menyala saat ditekan. GearBar tidak menyimpan yang Anda ketik.
 The scene's own colours = Warna asli suasana
+Level unknown: microphone is off = Level tidak diketahui: mikrofon mati
+waiting for battery level = menunggu level baterai

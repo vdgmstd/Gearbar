@@ -466,3 +466,5 @@ For the wave and the scenes = För vågen och scenerna
 Key presses = Tangenttryck
 Keys flare up when you press them. GearBar does not store what you type. = Tangenterna lyser upp när du trycker. GearBar sparar inte det du skriver.
 The scene's own colours = Scenens egna färger
+Level unknown: microphone is off = Nivå okänd: mikrofonen är av
+waiting for battery level = väntar på batterinivå

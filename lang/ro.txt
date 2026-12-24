@@ -470,3 +470,5 @@ For the wave and the scenes = Pentru val și scene
 Key presses = Apăsări
 Keys flare up when you press them. GearBar does not store what you type. = Tastele se aprind când le apeși. GearBar nu stochează ce tastezi.
 The scene's own colours = Culorile proprii ale scenei
+Level unknown: microphone is off = Nivel necunoscut: microfon oprit
+waiting for battery level = se așteaptă nivelul bateriei

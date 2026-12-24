@@ -466,3 +466,5 @@ For the wave and the scenes = Voor de golf en de scènes
 Key presses = Aanslagen
 Keys flare up when you press them. GearBar does not store what you type. = Toetsen lichten op als u ze indrukt. GearBar bewaart niet wat u typt.
 The scene's own colours = Eigen kleuren van de scène
+Level unknown: microphone is off = Niveau onbekend: microfoon staat uit
+waiting for battery level = wachten op batterijniveau
