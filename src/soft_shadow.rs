@@ -4,7 +4,7 @@
 //! decreasing alpha, then [`AlphaBlend`] onto the destination. Outer passes are
 //! nearly transparent; there is no solid filled card behind the content.
 
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, HDC, SelectObject,
@@ -73,9 +73,9 @@ pub fn draw(hdc: HDC, card: RECT, corner: i32, feather: i32, offset_y: i32) {
             if expand <= 0 {
                 continue;
             }
-            // Outer expand → tiny alpha; near the card → higher (still translucent).
+            // From nothing at the outer edge (or it would show as a line) to translucent at the card.
             let t = 1.0 - (expand as f32 / feather as f32);
-            let alpha = ((18.0 + 42.0 * t * t) as i32).clamp(2, 56) as u8;
+            let alpha = (56.0 * t * t).round() as u8;
             let r = RECT { left: local.left - expand, top: local.top - expand, right: local.right + expand, bottom: local.bottom + expand };
             let radius = (corner + expand / 2).max(2);
             stamp_round_rect(pixels, width, height, r, radius, alpha);
@@ -150,10 +150,4 @@ fn inside_round_rect(x: i32, y: i32, left: i32, top: i32, right: i32, bottom: i3
     let dx = (x - cx) as i64;
     let dy = (y - cy) as i64;
     dx * dx + dy * dy <= r2
-}
-
-/// Convenience: COLORREF helper unused by shadow but kept for call-site symmetry.
-#[allow(dead_code)]
-pub fn black() -> COLORREF {
-    COLORREF(0)
 }
