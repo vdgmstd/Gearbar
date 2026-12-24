@@ -7,6 +7,17 @@ matching GitHub release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Updates ask first.** A new version is announced in a notification; click it and confirm, and only then GearBar
+  downloads it, with a bar showing the download, checks it, saves a copy of your settings and installs it. The
+  *Install updates silently* option is gone; *Install update* in the settings asks nothing more, as before. Copies of
+  1.7.5 and older still install this update by themselves, from 1.7.6 on GearBar asks.
+- The check for a new version no longer uses GitHub's API, whose limit of 60 calls an hour is shared by everyone behind
+  one address, and a check that failed is tried again after half an hour instead of six hours.
+- Only the newest automatic backup is kept instead of five, so updates no longer pile them up. Backups saved by hand
+  are never removed.
+
 ## [1.7.5] - 2026-12-24
 
 Honest battery levels: no more old or empty values shown as live, and Sony earbuds read over their own protocol.
