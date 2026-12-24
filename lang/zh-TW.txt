@@ -463,3 +463,6 @@ Speed = 速度
 Effects = 效果
 No lights found = 找不到燈光
 For the wave and the scenes = 用於波浪和場景
+Key presses = 按鍵
+Keys flare up when you press them. GearBar does not store what you type. = 按下的按鍵會亮起。GearBar 不會儲存您輸入的內容。
+The scene's own colours = 場景本身的色彩

@@ -463,3 +463,6 @@ Speed = Швидкість
 Effects = Ефекти
 No lights found = Підсвічування не знайдено
 For the wave and the scenes = Для хвилі та сцен
+Key presses = Натискання
+Keys flare up when you press them. GearBar does not store what you type. = Клавіші спалахують при натисканні. GearBar не зберігає те, що ви друкуєте.
+The scene's own colours = Власні кольори сцени

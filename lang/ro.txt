@@ -467,3 +467,6 @@ Speed = Viteză
 Effects = Efecte
 No lights found = Nu s-a găsit iluminare
 For the wave and the scenes = Pentru val și scene
+Key presses = Apăsări
+Keys flare up when you press them. GearBar does not store what you type. = Tastele se aprind când le apeși. GearBar nu stochează ce tastezi.
+The scene's own colours = Culorile proprii ale scenei

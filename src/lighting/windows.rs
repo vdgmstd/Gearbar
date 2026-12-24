@@ -18,9 +18,10 @@
 //! (HID usage tables, HUTRR84; report IDs differ and are looked up by usage). Windows leaves a
 //! device alone whose AmbientLightingEnabled is 0. Nothing of it is kept by the device.
 //!
-//!   02 attributes      [1] lamps, u16; [3] width, [7] height, [11] depth, [19] least interval in us
+//!   02 attributes      [1] lamps, u16; [3] width, [7] height, [11] depth, [15] kind, [19] least interval in us
 //!   20 lamp request    [1] lamp, u16: the next response is about this one, then the ones after it
-//!   22 lamp response   [1] lamp, u16; [3] x, [7] y; [23] levels of R, G, B, I; [27] takes colours
+//!   22 lamp response   [1] lamp, u16; [3] x, [7] y; [23] levels of R, G, B, I; [27] takes colours;
+//!                      [28] its key (HID usage)
 //!   50 multi update    [1] lamps in it, 1-8; [2] 1: show; [3] their numbers, u16; [19] R G B I each
 //!   70 control         [1] 0: the program sets the lamps; 1: the device does
 //!
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use super::scenes::{self, Lamp};
 use super::stage::Painter;
-use super::{Driver, Effect, Kind, Look, Shown, Target, key_of};
+use super::{Driver, Effect, Kind, Look, Shown, Target, key_of, keys};
 use crate::device::DeviceKind;
 use crate::drivers::razer::clean_name;
 use crate::hid::{self, HidColl, HidDev};
@@ -158,6 +159,9 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
             let reports = Reports::of(c);
             if reports.is_some() {
                 effects.extend(Effect::DRAWN);
+                if reports.is_some_and(|reports| has_keys(c, &reports)) {
+                    effects.push(Effect::Keys);
+                }
             }
             Some(Target {
                 key: key_of(c.vid, &name),
@@ -248,6 +252,23 @@ impl Levels {
 /// a program that used it closes.
 const HOLD: Duration = Duration::from_secs(2);
 
+/// Whether it is a keyboard with a lamp for each key that tells which lamp is whose: two in its
+/// middle are asked.
+fn has_keys(c: &HidColl, reports: &Reports) -> bool {
+    const KEYBOARD: u32 = 1;
+    let Some(device) = HidDev::open_feature_only(c) else { return false };
+    let Some(about) = device.get_feature(reports.attributes) else { return false };
+    let count = u16::from_le_bytes([about[1], about[2]]);
+    if word(&about, 15) != KEYBOARD || !(keys::LAMPS..=MAX_LAMPS).contains(&count) {
+        return false;
+    }
+    [count / 2, count / 3].into_iter().any(|lamp| {
+        let [low, high] = lamp.to_le_bytes();
+        device.set_feature_strict(&[reports.request, low, high])
+            && device.get_feature(reports.response).is_some_and(|lamp| lamp.get(28).is_some_and(|&key| key != 0))
+    })
+}
+
 struct Array {
     device: HidDev,
     reports: Reports,
@@ -295,7 +316,7 @@ fn open(target: &Target) -> Option<Box<dyn Painter>> {
 /// Where the lamps are on the desk and what they take, from what the device tells about each;
 /// evenly spread if it does not.
 fn lamps(device: &HidDev, reports: &Reports, count: u16, (left, width): (f64, f64)) -> (Vec<Lamp>, Vec<Levels>) {
-    let spread = |i: u16| Lamp { x: left + width * (f64::from(i) + 0.5) / f64::from(count), y: scenes::MIDDLE };
+    let spread = |i: u16| Lamp::at(left + width * (f64::from(i) + 0.5) / f64::from(count), scenes::MIDDLE);
     let mut lamps: Vec<Lamp> = (0..count).map(spread).collect();
     let number = |lamp: &[u8]| usize::from(u16::from_le_bytes([lamp[1], lamp[2]]));
     let request = |lamp: u16| {
@@ -322,6 +343,9 @@ fn lamps(device: &HidDev, reports: &Reports, count: u16, (left, width): (f64, f6
         }
     }
     let levels = told.iter().map(|lamp| lamp.as_deref().map_or(Levels::FULL, Levels::told)).collect();
+    for (lamp, told) in lamps.iter_mut().zip(&told) {
+        lamp.key = told.as_ref().and_then(|told| told.get(28)).map_or(0, |&key| keys::named(key));
+    }
     let place = |lamp: Vec<u8>| (f64::from(word(&lamp, 3) as i32), f64::from(word(&lamp, 7) as i32));
     let Some(told) = told.into_iter().map(|lamp| lamp.map(place)).collect::<Option<Vec<(f64, f64)>>>() else {
         return (lamps, levels);
@@ -332,7 +356,7 @@ fn lamps(device: &HidDev, reports: &Reports, count: u16, (left, width): (f64, f6
     let (x, y) = (range(&|p| p.0), range(&|p| p.1));
     let part = |v: f64, (low, high): (f64, f64)| if high > low { (v - low) / (high - low) } else { 0.5 };
     for (lamp, place) in lamps.iter_mut().zip(&told) {
-        *lamp = Lamp { x: left + width * part(place.0, x), y: 0.5 * part(place.1, y) };
+        (lamp.x, lamp.y) = (left + width * part(place.0, x), 0.5 * part(place.1, y));
     }
     (lamps, levels)
 }
@@ -397,7 +421,7 @@ mod tests {
     /// A device Windows drives with the accent colour, and one left to itself.
     const ACCENT: Stored = Stored { enabled: 1, effect: 0, accent: 1, color: 0xFFD4_7800, brightness: 100 };
     const OWN: Stored = Stored { enabled: 0, ..ACCENT };
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100, tinted: false };
 
     #[test]
     fn paths_name_the_settings() {

@@ -463,3 +463,6 @@ Speed = Speed
 Effects = Effects
 No lights found = No lights found
 For the wave and the scenes = For the wave and the scenes
+Key presses = Key presses
+Keys flare up when you press them. GearBar does not store what you type. = Keys flare up when you press them. GearBar does not store what you type.
+The scene's own colours = The scene's own colours

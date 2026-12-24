@@ -463,3 +463,6 @@ Speed = 速度
 Effects = 効果
 No lights found = ライトが見つかりません
 For the wave and the scenes = ウェーブとシーン用
+Key presses = キー入力
+Keys flare up when you press them. GearBar does not store what you type. = 押したキーが明るく光ります。GearBar は入力内容を保存しません。
+The scene's own colours = シーン本来の色

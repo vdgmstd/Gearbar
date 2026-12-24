@@ -93,6 +93,8 @@ enum Hit {
     /// A slider with its track's ends.
     Slide(Slide, i32, i32),
     Swatch(u32),
+    /// The scene's own colours.
+    OwnColors,
     Effect(Effect),
 }
 
@@ -162,6 +164,7 @@ pub fn effect_label(effect: Effect) -> String {
         Effect::Fireflies => tr("Fireflies"),
         Effect::Comet => tr("Comet"),
         Effect::Heartbeat => tr("Heartbeat"),
+        Effect::Keys => tr("Key presses"),
         Effect::Sky => tr("Sky"),
         Effect::Battery => tr("Charge level"),
     }
@@ -171,6 +174,7 @@ pub fn effect_label(effect: Effect) -> String {
 fn effect_tip(effect: Effect) -> Option<String> {
     match effect {
         Effect::Comet => Some(tr("Flies from light to light")),
+        Effect::Keys => Some(tr("Keys flare up when you press them. GearBar does not store what you type.")),
         Effect::Sky => Some(tr("Follows the time of day")),
         Effect::Battery => Some(tr("Shows the lowest battery")),
         _ => None,
@@ -360,15 +364,13 @@ fn controls_height(light: &Light) -> i32 {
     2 * s(LINE) + s(SWATCHES_LINE) + if draws_scenes(light) { s(LINE) } else { 0 }
 }
 
-/// How many buttons lie side by side: plain effects in one line if their names fit.
-fn columns(effects: &[Effect], width: i32, scenes: bool) -> i32 {
-    let count = effects.len() as i32;
-    if scenes || count == 0 {
-        return 3;
-    }
+/// How many buttons lie side by side: all of a few, five of many, or three where the names are too
+/// long for that.
+fn columns(effects: &[Effect], width: i32) -> i32 {
+    let count = (effects.len() as i32).clamp(1, 5);
     let button = (width - (count - 1) * s(TILE_GAP)) / count;
     let widest = with_font(13, |hdc| effects.iter().map(|&effect| text_width(hdc, &effect_label(effect))).max().unwrap_or(0));
-    if count <= 6 && widest <= button - 2 * s(TILE_PAD) { count } else { 3 }
+    if widest <= button - 2 * s(TILE_PAD) { count } else { count.min(3) }
 }
 
 fn with_font<T>(size: i32, run: impl FnOnce(HDC) -> T) -> T {
@@ -396,9 +398,9 @@ fn page_height(view: &View, width: i32) -> i32 {
     let width = width - s(LIST) - s(SIDE);
     let mut height = s(CAPTION) + s(DESK) + s(GAP) + controls_height(&light);
     let (plain, scenes) = effects_of(&light);
-    for (effects, scenes) in [(plain, false), (scenes, true)] {
+    for effects in [plain, scenes] {
         if !effects.is_empty() {
-            height += s(HEADING) + tiles_height(effects.len(), columns(&effects, width, scenes));
+            height += s(HEADING) + tiles_height(effects.len(), columns(&effects, width));
         }
     }
     list.max(height + s(BOTTOM))
@@ -569,6 +571,7 @@ fn draw_controls(memory: HDC, card: RECT, light: &Light, hover: Option<RECT>, pa
         let area = slider(Slide::Colour, center).draw_hue(memory, hue, look.color);
         page.hits.push((area, Hit::Slide(Slide::Colour, left, right)));
         // The colour itself where the other lines have their values.
+        let seen = look.shows_color();
         let chip = RECT { left: value_right - s(24), top: center - s(8), right: value_right, bottom: center + s(8) };
         outline_round(memory, chip, s(4), look.color, palette.divider);
 
@@ -576,7 +579,7 @@ fn draw_controls(memory: HDC, card: RECT, light: &Light, hover: Option<RECT>, pa
         let center = center + s(LINE) / 2 + s(SWATCHES_LINE) / 2 - s(6);
         let cell = s(SWATCH);
         let last = SWATCHES.len() as i32 - 1;
-        let shown = look.effect.has_color().then_some(look.color);
+        let shown = seen.then_some(look.color);
         for (i, &color) in (0..).zip(&SWATCHES) {
             let x = left - cell / 2 + i * (right - left) / last;
             let rect = RECT { left: x, top: center - cell / 2, right: x + cell, bottom: center - cell / 2 + cell };
@@ -589,6 +592,13 @@ fn draw_controls(memory: HDC, card: RECT, light: &Light, hover: Option<RECT>, pa
                 fill_round(memory, dot, cell / 2 - inset, color);
             }
             page.hits.push((rect, Hit::Swatch(color)));
+        }
+
+        if look.effect.takes_tint() {
+            let rect = RECT { left: value_right - cell, top: center - cell / 2, right: value_right, bottom: center - cell / 2 + cell };
+            draw_wheel(memory, rect, !seen, hover == Some(rect));
+            page.tips.push((rect, tr("The scene's own colours")));
+            page.hits.push((rect, Hit::OwnColors));
         }
 
         if draws_scenes(light) {
@@ -610,6 +620,24 @@ fn draw_controls(memory: HDC, card: RECT, light: &Light, hover: Option<RECT>, pa
     }
 }
 
+/// A round button in every colour, for a scene's own ones.
+fn draw_wheel(hdc: HDC, rect: RECT, selected: bool, hovered: bool) {
+    let palette = crate::theme::get();
+    let size = rect.right - rect.left;
+    let ring = if selected || hovered { palette.text } else { palette.divider };
+    outline_round(hdc, rect, size / 2, palette.card, ring);
+    let inset = if selected { s(3) } else { 1 };
+    let dot = RECT { left: rect.left + inset, top: rect.top + inset, right: rect.right - inset, bottom: rect.bottom - inset };
+    for x in dot.left..dot.right {
+        unsafe {
+            let saved = SaveDC(hdc);
+            let _ = IntersectClipRect(hdc, x, dot.top, x + 1, dot.bottom);
+            fill_round(hdc, dot, size / 2 - inset, lighting::hue_color((330 * (x - dot.left) / (dot.right - dot.left)) as u16));
+            let _ = RestoreDC(hdc, saved);
+        }
+    }
+}
+
 /// The buttons of the plain effects or of the scenes under their heading. Returns where they end.
 #[allow(clippy::too_many_arguments)]
 fn draw_effects(
@@ -625,7 +653,7 @@ fn draw_effects(
     let palette = crate::theme::get();
     let accent = crate::theme::chrome_accent().0;
     let (heading, body, small) = (ui_fonts::ui_semibold(-s(14)), ui_fonts::ui_regular(-s(13)), ui_fonts::ui_regular(-s(12)));
-    let columns = columns(effects, right - left, scenes);
+    let columns = columns(effects, right - left);
     unsafe {
         let previous = SelectObject(memory, heading.into());
         SetTextColor(memory, COLORREF(palette.text));
@@ -702,17 +730,29 @@ fn draw_strip(hdc: HDC, rect: RECT, effect: Effect, light: &Light) {
     if columns <= 0 {
         return;
     }
-    let speed = if light.look.effect == effect { light.look.speed } else { 100 };
-    let look = Look { on: true, effect, color: light.look.color, brightness: 100, speed };
+    let color = light.look.color;
+    let look = match light.look.effect == effect {
+        true => Look { on: true, brightness: 100, ..light.look },
+        false => Look { on: true, effect, color, ..Look::UNTOUCHED },
+    };
     let part = |i: i32, count: i32| (f64::from(i) + 0.5) / f64::from(count);
-    let lamps: Vec<Lamp> =
-        (0..lines * columns).map(|i| Lamp { x: part(i % columns, columns), y: 0.5 * part(i / columns, lines) }).collect();
+    let lamps: Vec<Lamp> = (0..lines * columns).map(|i| Lamp::at(part(i % columns, columns), 0.5 * part(i / columns, lines))).collect();
     let (left, top) = (rect.left + (width - columns * step + step - dot) / 2, rect.top + (height - lines * step + step - dot) / 2);
     for (i, color) in (0..).zip(preview(&format!("strip:{effect:?}"), &look, &lamps, TELLING)) {
         let (x, y) = (left + i % columns * step, top + i / columns * step);
         fill_round(hdc, RECT { left: x, top: y, right: x + dot, bottom: y + dot }, s(2), blend(BODY, color, 0.9));
     }
 }
+
+/// The keys of those lines (`lighting::keys`).
+const KEY_NUMBERS: [&[u8]; 6] = [
+    &[0x29, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x4C],
+    &[0x35, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2D, 0x2E, 0x2A],
+    &[0x2B, 0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13, 0x2F, 0x30, 0x31],
+    &[0x39, 0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x33, 0x34, 0x28],
+    &[0xE1, 0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xE5],
+    &[0xE0, 0xE3, 0xE2, 0x2C, 0xE6, 0xE7, 0x65, 0xE4],
+];
 
 /// A keyboard's lines of keys, in quarters of a key: 15 keys each.
 const KEYS: [&[i32]; 6] = [
@@ -762,10 +802,8 @@ fn draw_desk(hdc: HDC, desk: RECT, view: &View) {
         let step_back = |color: u32| if near { color } else { blend(color, NIGHT, 0.65) };
         let look = Look { on: light.look.on && light.note != Note::Asleep, ..light.look };
         let (left, width) = lighting::place(light.kind);
-        let lit = |lamps: &[(f64, f64)]| -> Vec<u32> {
-            let lamps: Vec<Lamp> = lamps.iter().map(|&(x, y)| Lamp { x: left + width * x, y: 0.5 * y }).collect();
-            preview(&light.key, &look, &lamps, 0.0)
-        };
+        let lamp = |x: f64, y: f64| Lamp::at(left + width * x, 0.5 * y);
+        let lit = |lamps: &[Lamp]| preview(&light.key, &look, lamps, 0.0);
         let round = |rect: RECT, radius: i32, color: u32| fill_round(hdc, rect, radius, step_back(color));
         let inset =
             |rect: RECT, by: i32| RECT { left: rect.left + by, top: rect.top + by, right: rect.right - by, bottom: rect.bottom - by };
@@ -777,16 +815,16 @@ fn draw_desk(hdc: HDC, desk: RECT, view: &View) {
                 let inner = inset(rect, (rect.right - rect.left) / 42);
                 let (w, h) = (inner.right - inner.left, inner.bottom - inner.top);
                 let mut keys = Vec::new();
-                for (line, widths) in (0..).zip(KEYS) {
+                for (line, (widths, numbers)) in (0..).zip(KEYS.iter().zip(KEY_NUMBERS)) {
                     let mut at = 0;
-                    for width in widths {
+                    for (width, &number) in widths.iter().zip(numbers) {
                         let key = RECT {
                             left: inner.left + w * at / 60,
                             top: inner.top + h * line / 6,
                             right: inner.left + w * (at + width) / 60,
                             bottom: inner.top + h * (line + 1) / 6,
                         };
-                        keys.push((inset(key, 1), (f64::from(2 * at + width) / 120.0, f64::from(line) / 5.0)));
+                        keys.push((inset(key, 1), Lamp { key: number, ..lamp(f64::from(2 * at + width) / 120.0, f64::from(line) / 5.0) }));
                         at += width;
                     }
                 }
@@ -797,7 +835,7 @@ fn draw_desk(hdc: HDC, desk: RECT, view: &View) {
                 }
             }
             Kind::Device(DeviceKind::Mouse) => {
-                let colours = lit(&[(0.2, 0.5), (0.5, 0.5), (0.8, 0.5)]);
+                let colours = lit(&[lamp(0.2, 0.5), lamp(0.5, 0.5), lamp(0.8, 0.5)]);
                 let half = (rect.right - rect.left) / 2;
                 round(rect, half, glow(colours[1]));
                 round(inset(rect, s(4)), half - s(4), BODY);
@@ -814,7 +852,7 @@ fn draw_desk(hdc: HDC, desk: RECT, view: &View) {
                 round(logo, s(8), glow(colours[2]));
             }
             Kind::Device(kind) => {
-                let color = lit(&[(0.5, 0.5)])[0];
+                let color = lit(&[lamp(0.5, 0.5)])[0];
                 let half = (rect.right - rect.left) / 2;
                 round(rect, half, glow(color));
                 round(inset(rect, s(4)), half - s(4), BODY);
@@ -824,7 +862,7 @@ fn draw_desk(hdc: HDC, desk: RECT, view: &View) {
             }
             Kind::All | Kind::Case => {
                 round(rect, s(6), BODY);
-                let colours = lit(&[(0.2, 0.1), (0.5, 0.5), (0.8, 0.9)]);
+                let colours = lit(&[lamp(0.2, 0.1), lamp(0.5, 0.5), lamp(0.8, 0.9)]);
                 let inner = inset(rect, s(6));
                 let step = (inner.bottom - inner.top) / 3;
                 let size = (step - s(3)).min(inner.right - inner.left);
@@ -925,6 +963,11 @@ fn click(hit: Hit) {
         Hit::Swatch(color) => {
             if let Some(key) = picked_key() {
                 change(&key, Edit::Color(color), true);
+            }
+        }
+        Hit::OwnColors => {
+            if let Some(key) = picked_key() {
+                change(&key, Edit::OwnColors, true);
             }
         }
         Hit::Effect(effect) => {
@@ -1149,6 +1192,12 @@ mod tests {
         assert!(PAGE.with(|page| page.borrow().hits.len()) == 1, "only the close button");
         VIEW.with(|v| *v.borrow_mut() = View::default());
         DPI.set(96);
+    }
+
+    #[test]
+    fn drawn_keyboards_are_whole() {
+        assert!(KEYS.iter().all(|line| line.iter().sum::<i32>() == 60));
+        assert!(KEYS.iter().zip(KEY_NUMBERS).all(|(line, numbers)| line.len() == numbers.len()));
     }
 
     #[test]

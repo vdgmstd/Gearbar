@@ -463,3 +463,6 @@ Speed = Kecepatan
 Effects = Efek
 No lights found = Pencahayaan tidak ditemukan
 For the wave and the scenes = Untuk gelombang dan suasana
+Key presses = Ketikan
+Keys flare up when you press them. GearBar does not store what you type. = Tombol menyala saat ditekan. GearBar tidak menyimpan yang Anda ketik.
+The scene's own colours = Warna asli suasana

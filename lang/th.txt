@@ -463,3 +463,6 @@ Speed = ความเร็ว
 Effects = เอฟเฟกต์
 No lights found = ไม่พบแสงไฟ
 For the wave and the scenes = สำหรับคลื่นและฉาก
+Key presses = การกดปุ่ม
+Keys flare up when you press them. GearBar does not store what you type. = ปุ่มจะสว่างขึ้นเมื่อกด GearBar ไม่เก็บสิ่งที่คุณพิมพ์
+The scene's own colours = สีของฉากเอง

@@ -193,7 +193,8 @@ fn colors(model: Model, port: u8, [r, g, b]: [u8; 3]) -> Vec<u8> {
 fn spectrum(port: u8) -> Vec<u8> {
     let mut packet = colors(Model::Strimer, port, [0; 3]);
     for (led, hue) in packet[2..].as_chunks_mut::<3>().0.iter_mut().zip((0..360).step_by(60)) {
-        let [r, g, b] = limited(&Look { on: true, effect: Effect::Solid, color: hue_color(hue), brightness: 100, speed: 100 });
+        let [r, g, b] =
+            limited(&Look { on: true, effect: Effect::Solid, color: hue_color(hue), brightness: 100, speed: 100, tinted: false });
         *led = [r, b, g];
     }
     packet
@@ -315,7 +316,7 @@ fn show(target: &Target, look: &Look, _settled: bool) -> Shown {
 mod tests {
     use super::*;
 
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100, tinted: false };
     const WHITE: Look = Look { color: 0x00FF_FFFF, ..RED };
     const MODELS: [Model; 5] = [Model::Sl, Model::SlV2, Model::Al, Model::Infinity, Model::Strimer];
 
@@ -417,7 +418,7 @@ mod tests {
             for effect in [Effect::Solid, Effect::Breathing, Effect::Rainbow, Effect::Device] {
                 for color in [0, 0x00FF_FFFF, 0x0000_FFFF, 0x00FF_00FF, 0x00FE_FFFF] {
                     for (on, brightness) in [(true, 1), (true, 60), (true, 100), (false, 100)] {
-                        for packet in packets(model, &Look { on, effect, color, brightness, speed: 100 }) {
+                        for packet in packets(model, &Look { on, effect, color, brightness, speed: 100, tinted: false }) {
                             assert!(allowed(model, &packet), "{model:?} {packet:02X?}");
                             assert!(packet.len() <= model.longest());
                         }

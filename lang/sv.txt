@@ -463,3 +463,6 @@ Speed = Hastighet
 Effects = Effekter
 No lights found = Ingen belysning hittades
 For the wave and the scenes = För vågen och scenerna
+Key presses = Tangenttryck
+Keys flare up when you press them. GearBar does not store what you type. = Tangenterna lyser upp när du trycker. GearBar sparar inte det du skriver.
+The scene's own colours = Scenens egna färger

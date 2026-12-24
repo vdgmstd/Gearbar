@@ -463,3 +463,6 @@ Speed = Velocità
 Effects = Effetti
 No lights found = Nessuna illuminazione trovata
 For the wave and the scenes = Per l'onda e le scene
+Key presses = Digitazione
+Keys flare up when you press them. GearBar does not store what you type. = I tasti si illuminano quando li premi. GearBar non memorizza ciò che scrivi.
+The scene's own colours = Colori propri della scena

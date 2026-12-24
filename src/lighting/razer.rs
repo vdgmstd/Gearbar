@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::scenes::{self, Lamp};
 use super::stage::Painter;
-use super::{Driver, Effect, Kind, Look, Shown, Target, key_of};
+use super::{Driver, Effect, Kind, Look, Shown, Target, key_of, keys};
 use crate::drivers::razer::{self, Answer};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
@@ -137,7 +137,20 @@ fn lamp(pid: u16, kind: Kind, (rows, columns): (u8, u8), row: u8, column: u8) ->
         _ if rows > 1 => (along(column, columns), 0.5 * f64::from(row) / f64::from(rows - 1)),
         _ => (along(column, columns), scenes::MIDDLE),
     };
-    Lamp { x: left + width * x, y }
+    let key = first_key(pid).filter(|_| rows > 4).map_or(0, |first| keys::at(row, column, first));
+    Lamp { key, ..Lamp::at(left + width * x, y) }
+}
+
+/// The column of Esc on keyboards whose keys are laid out like all others (OpenRGB's maps); the
+/// columns before it hold macro keys. None: another layout, a small one or not known.
+fn first_key(pid: u16) -> Option<u8> {
+    match pid {
+        0x0287 | BLACKWIDOW_V4_PRO => Some(2),
+        0x0203 | 0x0209 | 0x0216 | 0x021A | 0x021E | 0x0221 | 0x0226 | 0x0227 | 0x0228 | 0x022A | 0x0241 | 0x0243 | 0x024E | 0x025D
+        | 0x025E | 0x0266 | 0x0293 | 0x02A6 | 0x02A7 | 0x0A24 => Some(1),
+        0x025A | 0x025C | 0x026B | 0x026C | 0x0290 | 0x0292 | 0x0296 | 0x0298 => Some(0),
+        _ => None,
+    }
 }
 
 /// How often a sleeping device is noticed, and its brightness sent once more.
@@ -239,6 +252,7 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
         let size = if known.iter().all(|effects| effects.contains(&CUSTOM)) { picture_size(&reply) } else { (0, 0) };
         if size != (0, 0) {
             effects.extend(Effect::DRAWN);
+            effects.extend(first_key(c.pid).filter(|_| size.0 > 4).map(|_| Effect::Keys));
         }
         // Its own brightness, to come back to after off.
         let (answer, reply) = ask(&d, tid, 0x84, 3, &[SAVED_NOT, leds[0], 0]);
@@ -292,7 +306,7 @@ mod tests {
     use super::*;
     use crate::device::DeviceKind;
 
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100, tinted: false };
 
     #[test]
     fn regions_of_both_checked_devices() {

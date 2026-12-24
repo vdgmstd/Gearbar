@@ -463,3 +463,6 @@ Speed = Hız
 Effects = Efektler
 No lights found = Aydınlatma bulunamadı
 For the wave and the scenes = Dalga ve sahneler için
+Key presses = Tuş vuruşu
+Keys flare up when you press them. GearBar does not store what you type. = Tuşlar basınca parlar. GearBar yazdıklarınızı saklamaz.
+The scene's own colours = Sahnenin kendi renkleri

@@ -154,8 +154,7 @@ impl Stream {
 }
 
 fn picture(lamps: &[Lamp], look: &Look, ahead: f64) -> Vec<[u8; 3]> {
-    let now = Moment::now(look, ahead);
-    lamps.iter().enumerate().map(|(i, lamp)| scenes::paint(look.effect, *lamp, (i, lamps.len()), look.rgb(), &now)).collect()
+    scenes::picture(look, lamps, &Moment::now(look, ahead))
 }
 
 #[cfg(test)]
@@ -199,7 +198,7 @@ mod tests {
             level: None,
         };
         let look = Look { effect: Effect::Wave, brightness: 70, ..Look::UNTOUCHED };
-        let open: Open = |_| Some(Box::new(Paper([Lamp { x: 0.0, y: 0.0 }, Lamp { x: 1.0, y: 0.0 }], 0)));
+        let open: Open = |_| Some(Box::new(Paper([Lamp::at(0.0, 0.0), Lamp::at(1.0, 0.0)], 0)));
         let stream = Stream::start(&target, open, look, 0.0);
         assert!(stream.serves(&target));
         std::thread::sleep(RETRY + Duration::from_millis(200));

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use super::{Effect, Kind, Look};
+use super::{Effect, Kind, Look, keys};
 use crate::device::DeviceKind;
 
 /// A lamp's place on the desk: `x` from left to right (`DESK`), `y` from the back (0) to the
@@ -23,6 +23,14 @@ use crate::device::DeviceKind;
 pub struct Lamp {
     pub x: f64,
     pub y: f64,
+    /// The key it lights (`keys`); 0: none.
+    pub key: u8,
+}
+
+impl Lamp {
+    pub fn at(x: f64, y: f64) -> Lamp {
+        Lamp { x, y, key: 0 }
+    }
 }
 
 /// The desk's width, in keyboards.
@@ -63,7 +71,7 @@ pub fn set_battery(battery: Option<(u8, bool)>) {
 }
 
 /// Seconds since the first call.
-fn seconds() -> f64 {
+pub(super) fn seconds() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
@@ -354,8 +362,99 @@ fn battery(lamp: Lamp, now: &Moment) -> Rgb {
     sum(scaled(tint, filled * glow), scaled(tint, 0.02))
 }
 
+/// Where keys were pressed, and how brightly each still glows (0-1).
+type Presses = Vec<(f64, f64, f64)>;
+
+/// A press glows this many seconds after the key came up.
+const GLOW: f64 = 0.45;
+
+/// The keys of `lamps` pressed a moment ago; for a picture without keys somebody types.
+fn presses(lamps: &[Lamp], rate: f64) -> Presses {
+    let glow = |ago: f64| (-ago * rate / GLOW).exp();
+    if lamps.iter().any(|lamp| lamp.key != 0) {
+        let pressed = |lamp: &Lamp| keys::since(lamp.key).map(|ago| (lamp.x, lamp.y, glow(ago)));
+        return lamps.iter().filter_map(pressed).filter(|(.., glow)| *glow > 0.01).collect();
+    }
+    const EVERY: f64 = 0.35;
+    let (time, last) = (seconds(), (seconds() / EVERY).floor() as i64);
+    let typed = |i: i64| {
+        let lamp = lamps[(chance(i, 10, 0) * lamps.len() as f64) as usize % lamps.len()];
+        (lamp.x, lamp.y, glow(time - i as f64 * EVERY))
+    };
+    if lamps.is_empty() { Vec::new() } else { (last - 5..=last).map(typed).collect() }
+}
+
+/// Keys rest in a dim light, and flare up where they are pressed; those beside catch some of it.
+fn typing(lamp: Lamp, colour: Rgb, presses: &Presses) -> Rgb {
+    let near = |&(x, y, glow): &(f64, f64, f64)| {
+        let away = ((lamp.x - x).powi(2) + (lamp.y - y).powi(2)).sqrt();
+        if away < 0.001 { glow } else { 0.4 * glow * bell(away, 0.06) }
+    };
+    let light = presses.iter().map(near).fold(0.0, f64::max);
+    mix(scaled(colour, 0.2 + 0.8 * light), [1.0; 3], 0.35 * light.powi(3))
+}
+
+/// Hue (turns), saturation and value.
+fn hsv(rgb: Rgb) -> Rgb {
+    let (most, least) = (rgb[0].max(rgb[1]).max(rgb[2]), rgb[0].min(rgb[1]).min(rgb[2]));
+    let span = most - least;
+    if span <= 0.0 {
+        return [0.0, 0.0, most];
+    }
+    let turn = if most == rgb[0] {
+        (rgb[1] - rgb[2]) / span
+    } else if most == rgb[1] {
+        2.0 + (rgb[2] - rgb[0]) / span
+    } else {
+        4.0 + (rgb[0] - rgb[1]) / span
+    };
+    [(turn / 6.0).rem_euclid(1.0), span / most, most]
+}
+
+/// A scene's colour `rgb` in the colour the user picked: what differs from the scene's `own` colour
+/// differs a little from the picked one too, and white stays white.
+fn tinted(rgb: Rgb, own: Rgb, colour: Rgb) -> Rgb {
+    let ([turn, strength, value], [own, ..], [picked, picked_strength, picked_value]) = (hsv(rgb), hsv(own), hsv(colour));
+    let away = ((turn - own) * std::f64::consts::TAU).sin();
+    let pure = mix([1.0; 3], hue(picked + 0.08 * away), strength * picked_strength);
+    scaled(pure, value * picked_value.max(0.2))
+}
+
+/// The wave in one colour: it swells instead of going round the wheel.
+fn swell(lamp: Lamp, colour: Rgb, time: f64) -> Rgb {
+    let turn = (lamp.x / DESK + lamp.y * 0.15 - time * 0.16) * 2.0 * std::f64::consts::TAU;
+    let shade = tinted(hue(turn.sin() * 0.25), hue(0.0), colour);
+    scaled(shade, 0.12 + 0.88 * (0.5 + 0.5 * turn.cos()).powi(2))
+}
+
+/// What the lamps of a light show at `now`, without the look's brightness.
+pub(super) fn picture(look: &Look, lamps: &[Lamp], now: &Moment) -> Vec<[u8; 3]> {
+    let presses = if look.effect == Effect::Keys { presses(lamps, rate(look)) } else { Vec::new() };
+    let picked = look.rgb().map(|c| f64::from(c) / 255.0);
+    let own = Look { color: look.effect.still(0x00FF_FFFF), ..*look }.rgb().map(|c| f64::from(c) / 255.0);
+    let shown = |(i, &lamp): (usize, &Lamp)| {
+        let rgb = match look.effect {
+            Effect::Keys => typing(lamp, picked, &presses),
+            Effect::Wave if look.is_tinted() => swell(lamp, picked, now.time),
+            effect => {
+                let rgb = paint(effect, lamp, (i, lamps.len()), look.rgb(), now);
+                if !look.is_tinted() {
+                    return rgb;
+                }
+                tinted(rgb.map(|c| f64::from(c) / 255.0), own, picked)
+            }
+        };
+        bytes(rgb)
+    };
+    lamps.iter().enumerate().map(shown).collect()
+}
+
+fn bytes(rgb: Rgb) -> [u8; 3] {
+    rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
 /// The colour of lamp `index` of `count` at `now`; `colour` is the one the user picked.
-pub(super) fn paint(effect: Effect, lamp: Lamp, (index, count): (usize, usize), colour: [u8; 3], now: &Moment) -> [u8; 3] {
+fn paint(effect: Effect, lamp: Lamp, (index, count): (usize, usize), colour: [u8; 3], now: &Moment) -> [u8; 3] {
     let colour = colour.map(|c| f64::from(c) / 255.0);
     let rgb = match effect {
         Effect::Wave => wave(lamp, now.time),
@@ -368,9 +467,9 @@ pub(super) fn paint(effect: Effect, lamp: Lamp, (index, count): (usize, usize), 
         Effect::Heartbeat => heartbeat(lamp, colour, now.time),
         Effect::Sky => sky(lamp, (index, count), now),
         Effect::Battery => battery(lamp, now),
-        Effect::Solid | Effect::Breathing | Effect::Rainbow | Effect::Device => colour,
+        Effect::Solid | Effect::Breathing | Effect::Rainbow | Effect::Device | Effect::Keys => colour,
     };
-    rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+    bytes(rgb)
 }
 
 /// What `lamps` of a light show now, for a picture of it on the screen (0x00BBGGRR). Effects the
@@ -383,20 +482,25 @@ pub fn preview(look: &Look, ahead: f64, lamps: &[Lamp]) -> Vec<u32> {
         Effect::Breathing => level * (0.52 - 0.48 * (now.time * 1.6).cos()),
         _ => level,
     };
-    let shown = |(i, lamp): (usize, &Lamp)| {
-        let rgb = match look.effect {
-            Effect::Rainbow => hue(now.time / 8.0).map(|c| (c * 255.0) as u8),
-            // Nobody knows what its own lighting looks like.
-            Effect::Device => [0x58; 3],
-            effect => paint(effect, *lamp, (i, lamps.len()), look.rgb(), &now),
-        };
+    let colours = match look.effect {
+        Effect::Rainbow => vec![bytes(hue(now.time / 8.0)); lamps.len()],
+        // Nobody knows what its own lighting looks like.
+        Effect::Device => vec![[0x58; 3]; lamps.len()],
+        _ => picture(look, lamps, &now),
+    };
+    let shown = |rgb: [u8; 3]| {
         let [r, g, b] = rgb.map(|c| (f64::from(c) * part).round() as u32);
         r | g << 8 | b << 16
     };
-    lamps.iter().enumerate().map(shown).collect()
+    colours.into_iter().map(shown).collect()
 }
 
 impl Effect {
+    /// A scene with colours of its own, which can be shown in another one.
+    pub fn takes_tint(self) -> bool {
+        self.is_drawn() && !self.has_color()
+    }
+
     /// Drawn by GearBar, so only while it runs.
     pub fn is_drawn(self) -> bool {
         self == Effect::Wave || self.is_scene()
@@ -409,6 +513,7 @@ impl Effect {
     /// The colour a scene is known by, 0x00BBGGRR.
     fn colour(self) -> Option<u32> {
         Some(match self {
+            Effect::Keys => 0x00FF_8000,
             Effect::Aurora => 0x00BF_BF00,
             Effect::Campfire => 0x0000_48FF,
             Effect::Ocean => 0x00B0_6000,
@@ -450,9 +555,9 @@ mod tests {
     ];
     /// A keyboard of 6 by 22, a mouse of 13 and one lamp in the case.
     fn desk() -> Vec<Vec<Lamp>> {
-        let keyboard = (0..132).map(|i| Lamp { x: (f64::from(i % 22) + 0.5) / 22.0, y: f64::from(i / 22) * 0.1 }).collect();
-        let mouse = (0..13).map(|i| Lamp { x: 1.15 + 0.15 * f64::from(i) / 12.0, y: MIDDLE }).collect();
-        vec![keyboard, mouse, vec![Lamp { x: 1.6, y: MIDDLE }]]
+        let keyboard = (0..132).map(|i| Lamp::at((f64::from(i % 22) + 0.5) / 22.0, f64::from(i / 22) * 0.1)).collect();
+        let mouse = (0..13).map(|i| Lamp::at(1.15 + 0.15 * f64::from(i) / 12.0, MIDDLE)).collect();
+        vec![keyboard, mouse, vec![Lamp::at(1.6, MIDDLE)]]
     }
 
     fn at(time: f64) -> Moment {
@@ -526,13 +631,13 @@ mod tests {
             (0..200).max_by(|&a, &b| level(a).total_cmp(&level(b))).unwrap()
         };
         let path = 0.12 + 0.26 * chance(0, 7, 0);
-        let peaks = [0.1, 0.9, 1.2, 1.6].map(|x| peak(Lamp { x, y: path }));
+        let peaks = [0.1, 0.9, 1.2, 1.6].map(|x| peak(Lamp::at(x, path)));
         assert!(peaks.is_sorted() && peaks[0] < peaks[3], "{peaks:?}");
     }
 
     #[test]
     fn the_sky_follows_the_clock() {
-        let lamp = Lamp { x: 0.5, y: 0.1 };
+        let lamp = Lamp::at(0.5, 0.1);
         // A lamp that is no star.
         let index = (0..).find(|&i| chance(i, 8, 0) > 0.14).unwrap() as usize;
         let at = |hour: f64| paint(Effect::Sky, lamp, (index, 100), [0; 3], &Moment { time: 0.0, hour, battery: None });
@@ -546,7 +651,7 @@ mod tests {
     fn a_battery_fills_the_keyboard() {
         let lit = |percent: u8| {
             let now = Moment { time: 3.0, hour: 0.0, battery: Some((percent, false)) };
-            let keys = (0..100).map(|i| Lamp { x: (f64::from(i) + 0.5) / 100.0, y: MIDDLE });
+            let keys = (0..100).map(|i| Lamp::at((f64::from(i) + 0.5) / 100.0, MIDDLE));
             keys.filter(|&lamp| light(paint(Effect::Battery, lamp, (0, 100), [0; 3], &now)) > 0.1).count()
         };
         assert!((48..=54).contains(&lit(50)), "{}", lit(50));
@@ -555,6 +660,50 @@ mod tests {
         assert_eq!(Moment::now(&Look::UNTOUCHED, 0.0).battery, Some((42, true)));
         set_battery(None);
         assert_eq!(Moment::now(&Look::UNTOUCHED, 0.0).battery, None);
+    }
+
+    /// Every scene takes a colour: red fire turns to blue fire, white stays white, and it lives on.
+    #[test]
+    fn scenes_take_a_colour() {
+        let blue = Look { color: 0x00FF_2000, tinted: true, ..Look::UNTOUCHED };
+        for effect in DRAWN.into_iter().filter(|effect| effect.takes_tint()) {
+            let look = Look { effect, ..blue };
+            let lamps = &desk()[0];
+            let pictures: Vec<_> = (0..400).map(|i| scenes_picture(&look, lamps, f64::from(i) * 0.1)).collect();
+            let total = |channel: usize| pictures.iter().flatten().map(|rgb| u64::from(rgb[channel])).sum::<u64>();
+            assert!(total(2) > 2 * total(0), "{effect:?}: {} red, {} blue", total(0), total(2));
+            assert!(pictures.windows(10).any(|w| w[0] != w[9]) && total(2) > 0, "{effect:?}");
+            // In its own colours it is not the same.
+            let green = Look { color: 0x0000_FF00, ..look };
+            assert_ne!(scenes_picture(&Look { tinted: false, ..green }, lamps, 7.0), scenes_picture(&green, lamps, 7.0), "{effect:?}");
+        }
+        assert_eq!(bytes(tinted([1.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])), [255; 3]);
+        assert_eq!(bytes(tinted([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])), [0, 0, 255]);
+        assert_eq!(bytes(tinted([0.5, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0; 3])), [128; 3]);
+    }
+
+    fn scenes_picture(look: &Look, lamps: &[Lamp], time: f64) -> Vec<[u8; 3]> {
+        super::picture(look, lamps, &Moment { hour: (19.0 + time / 10.0) % 24.0, ..at(time) })
+    }
+
+    /// The key pressed flares up, its neighbours a little, the others not.
+    #[test]
+    fn pressed_keys_flare_up() {
+        // Numbers no other test presses.
+        let lamps: Vec<Lamp> = (0..20).map(|i| Lamp { key: 0xA8 + i, ..Lamp::at(f64::from(i) * 0.05, 0.2) }).collect();
+        let look = Look { effect: Effect::Keys, color: 0x0000_00FF, ..Look::UNTOUCHED };
+        let red = |lamps: &[Lamp]| -> Vec<u8> { scenes_picture(&look, lamps, 0.0).iter().map(|rgb| rgb[0]).collect() };
+        let rest = red(&lamps);
+        assert!(rest.iter().all(|&level| level == rest[0] && (20..60).contains(&level)), "{rest:?}");
+        keys::pressed(0xA8 + 5, true);
+        let lit = red(&lamps);
+        assert!(lit[5] == 255 && lit[4] > rest[4] + 20 && lit[4] < 160 && lit[15] == rest[15], "{lit:?}");
+        keys::pressed(0xA8 + 5, false);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!((100..250).contains(&red(&lamps)[5]));
+        // A picture without keys shows somebody typing.
+        let shown = red(&(0..42).map(|i| Lamp::at(f64::from(i) / 42.0, 0.2)).collect::<Vec<_>>());
+        assert!(shown.iter().any(|&level| level > 60));
     }
 
     /// Another speed never makes a scene jump, and lights of one speed run together.
@@ -580,7 +729,7 @@ mod tests {
 
     #[test]
     fn a_preview_shows_the_look() {
-        let lamps = [Lamp { x: 0.1, y: 0.1 }, Lamp { x: 0.9, y: 0.1 }];
+        let lamps = [Lamp::at(0.1, 0.1), Lamp::at(0.9, 0.1)];
         let red = Look { effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, ..Look::UNTOUCHED };
         assert_eq!(preview(&red, 0.0, &lamps), [0xFF, 0xFF]);
         assert_eq!(preview(&Look { on: false, ..red }, 0.0, &lamps), [0, 0]);

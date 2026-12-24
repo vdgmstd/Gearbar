@@ -463,3 +463,6 @@ Speed = Snelheid
 Effects = Effecten
 No lights found = Geen verlichting gevonden
 For the wave and the scenes = Voor de golf en de scènes
+Key presses = Aanslagen
+Keys flare up when you press them. GearBar does not store what you type. = Toetsen lichten op als u ze indrukt. GearBar bewaart niet wat u typt.
+The scene's own colours = Eigen kleuren van de scène

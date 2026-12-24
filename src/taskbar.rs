@@ -1092,7 +1092,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     unsafe {
         match message {
             WM_INPUT => {
-                if crate::raw_wake::on_input(window, lparam) {
+                if !crate::key_input::on_input(lparam) && crate::raw_wake::on_input(window, lparam) {
                     // The sleeping mouse moved: read now instead of at the next poll.
                     STATE.with(|state| {
                         if let Some(state) = state.borrow_mut().as_mut() {
@@ -1789,8 +1789,10 @@ fn stop_lights() {
     });
 }
 
-/// Hands the lights to the windows that show them.
+/// Hands the lights to the windows that show them, and listens to the keyboard while one shows the
+/// presses.
 fn show_lights(lights: &[lighting::Light]) {
+    crate::key_input::sync(CONTROLLER.get(), lights);
     flyout::set_lights(lights);
     crate::lighting_window::set_lights(lights);
 }

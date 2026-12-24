@@ -463,3 +463,6 @@ Speed = Sebesség
 Effects = Effektek
 No lights found = Nem található világítás
 For the wave and the scenes = A hullámhoz és a jelenetekhez
+Key presses = Leütések
+Keys flare up when you press them. GearBar does not store what you type. = A billentyűk lenyomáskor felvillannak. A GearBar nem tárolja, amit gépel.
+The scene's own colours = A jelenet saját színei

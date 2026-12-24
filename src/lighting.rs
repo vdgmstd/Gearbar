@@ -23,6 +23,7 @@ use stage::Stream;
 
 mod asus;
 mod hubs;
+pub mod keys;
 mod lianli;
 mod logitech;
 mod razer;
@@ -53,6 +54,8 @@ pub enum Effect {
     Fireflies,
     Comet,
     Heartbeat,
+    /// Keys flare up when they are pressed.
+    Keys,
     /// The sky at this time of day.
     Sky,
     /// The lowest battery.
@@ -60,7 +63,7 @@ pub enum Effect {
 }
 
 impl Effect {
-    const NAMES: [(Effect, &str); 14] = [
+    const NAMES: [(Effect, &str); 15] = [
         (Effect::Solid, "solid"),
         (Effect::Breathing, "breathing"),
         (Effect::Rainbow, "rainbow"),
@@ -73,10 +76,12 @@ impl Effect {
         (Effect::Fireflies, "fireflies"),
         (Effect::Comet, "comet"),
         (Effect::Heartbeat, "heartbeat"),
+        (Effect::Keys, "keys"),
         (Effect::Sky, "sky"),
         (Effect::Battery, "battery"),
     ];
-    /// Those of `scenes`, in the order they are offered.
+    /// Those of `scenes` for every light that takes single colours, in the order they are offered.
+    /// `Keys` is for keyboards whose keys are known only.
     const DRAWN: [Effect; 10] = [
         Effect::Wave,
         Effect::Aurora,
@@ -91,7 +96,7 @@ impl Effect {
     ];
 
     pub fn has_color(self) -> bool {
-        matches!(self, Effect::Solid | Effect::Breathing | Effect::Comet | Effect::Heartbeat)
+        matches!(self, Effect::Solid | Effect::Breathing | Effect::Comet | Effect::Heartbeat | Effect::Keys)
     }
 }
 
@@ -106,11 +111,13 @@ pub struct Look {
     pub brightness: u8,
     /// How fast an effect drawn by GearBar moves, in percent of its usual speed.
     pub speed: u8,
+    /// A scene with colours of its own shows them in shades of `color`.
+    pub tinted: bool,
 }
 
 impl Look {
     /// A light not changed in GearBar yet.
-    pub const UNTOUCHED: Look = Look { on: true, effect: Effect::Device, color: 0x00FF_FFFF, brightness: 100, speed: 100 };
+    pub const UNTOUCHED: Look = Look { on: true, effect: Effect::Device, color: 0x00FF_FFFF, brightness: 100, speed: 100, tinted: false };
     pub const SLOWEST: u8 = 25;
     pub const FASTEST: u8 = 200;
 
@@ -119,9 +126,25 @@ impl Look {
         !self.on || self.effect != Effect::Device
     }
 
+    /// Whether a scene shows the picked colour instead of its own ones.
+    pub fn is_tinted(&self) -> bool {
+        self.tinted && self.effect.takes_tint()
+    }
+
+    /// Whether the picked colour is seen.
+    pub fn shows_color(&self) -> bool {
+        self.effect.has_color() || self.is_tinted()
+    }
+
     /// What stays on the light of a drawn effect when GearBar closes.
     fn left(&self) -> Look {
-        Look { effect: Effect::Solid, color: self.effect.still(self.color), speed: 100, ..*self }
+        Look {
+            effect: Effect::Solid,
+            color: if self.is_tinted() { self.color } else { self.effect.still(self.color) },
+            speed: 100,
+            tinted: false,
+            ..*self
+        }
     }
 
     pub fn rgb(&self) -> [u8; 3] {
@@ -142,7 +165,7 @@ impl Look {
 
     pub fn to_json(&self) -> Value {
         let effect = Effect::NAMES.iter().find(|(e, _)| *e == self.effect).map_or("solid", |(_, name)| *name);
-        json!({ "on": self.on, "effect": effect, "color": self.color, "brightness": self.brightness, "speed": self.speed })
+        json!({ "on": self.on, "effect": effect, "color": self.color, "brightness": self.brightness, "speed": self.speed, "tinted": self.tinted })
     }
 
     pub fn from_json(value: &Value) -> Option<Look> {
@@ -153,6 +176,7 @@ impl Look {
             color: value["color"].as_u64()? as u32 & 0x00FF_FFFF,
             brightness: value["brightness"].as_u64()?.clamp(1, 100) as u8,
             speed: value["speed"].as_u64().map_or(100, |speed| speed.clamp(Look::SLOWEST.into(), Look::FASTEST.into()) as u8),
+            tinted: value["tinted"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -200,6 +224,8 @@ pub enum Edit {
     Color(u32),
     /// Only where GearBar draws the effect.
     Speed(u8),
+    /// A scene goes back to its own colours.
+    OwnColors,
     Effect(Effect),
 }
 
@@ -211,15 +237,21 @@ fn edited(light: &Light, edit: Edit) -> Look {
         Edit::Power(true) if !light.look.on && look.effect == Effect::Device && !light.own_back => look.effect = Effect::Solid,
         Edit::Power(_) => return look,
         Edit::Brightness(level) => look.brightness = level.clamp(1, 100),
-        Edit::Color(color) => look.color = color & 0x00FF_FFFF,
+        Edit::Color(color) => (look.color, look.tinted) = (color & 0x00FF_FFFF, look.effect.takes_tint()),
         Edit::Speed(speed) if look.effect.is_drawn() => look.speed = speed.clamp(Look::SLOWEST, Look::FASTEST),
         Edit::Speed(_) => return light.look,
-        Edit::Effect(effect) if light.effects.contains(&effect) => look.effect = effect,
+        Edit::OwnColors if look.is_tinted() => look.tinted = false,
+        Edit::OwnColors => return light.look,
+        // Another scene starts in its own colours.
+        Edit::Effect(effect) if light.effects.contains(&effect) => {
+            look.tinted &= effect == look.effect;
+            look.effect = effect;
+        }
         Edit::Effect(_) => return light.look,
     }
     // A brightness or colour picked for a light that shows its own lighting takes it over.
     let shows_it = match edit {
-        Edit::Color(_) => look.effect.has_color(),
+        Edit::Color(_) => look.shows_color(),
         Edit::Brightness(_) => look.effect != Effect::Device,
         _ => true,
     };
@@ -260,6 +292,7 @@ pub fn all_row(lights: &[Light]) -> Option<Light> {
         effects: [Effect::Solid, Effect::Breathing, Effect::Rainbow]
             .into_iter()
             .chain(Effect::DRAWN)
+            .chain([Effect::Keys])
             .filter(|effect| lights.iter().any(|light| light.effects.contains(effect)))
             .collect(),
         look: Look {
@@ -269,6 +302,7 @@ pub fn all_row(lights: &[Light]) -> Option<Light> {
             color: if same(&|look| look.color == first.color) { first.color } else { Look::UNTOUCHED.color },
             brightness: shown.iter().map(|light| light.look.brightness).max().unwrap_or(100),
             speed: first.speed,
+            tinted: same(&|look| look.is_tinted() == first.is_tinted()) && first.is_tinted(),
         },
         note: Note::None,
         own_back: true,
@@ -320,12 +354,13 @@ pub fn sample() -> Vec<Light> {
             .into_iter()
             .chain(own.then_some(Effect::Device))
             .chain(Effect::DRAWN)
+            .chain((kind == Kind::Device(DeviceKind::Keyboard)).then_some(Effect::Keys))
             .collect(),
         look,
         note: Note::None,
         own_back: true,
     };
-    let look = Look { on: true, effect: Effect::Solid, color: 0x00FF_8000, brightness: 60, speed: 100 };
+    let look = Look { on: true, effect: Effect::Solid, color: 0x00FF_8000, brightness: 60, speed: 100, tinted: false };
     vec![
         light("light:keyboard", "Razer BlackWidow V4 Pro", Kind::Device(DeviceKind::Keyboard), look, false),
         light("light:mouse", "Razer Basilisk V3 Pro", Kind::Device(DeviceKind::Mouse), look, false),
@@ -869,9 +904,42 @@ mod tests {
         assert!(edit(&mut lights, "light:mouse", Edit::Effect(Effect::Device)).is_empty());
         // Off keeps the look, and any other change switches on again.
         edit(&mut lights, "light:case", Edit::Power(false));
-        assert_eq!(lights[2].look, Look { on: false, effect: Effect::Solid, color: 0x0000_00FF, brightness: 80, speed: 100 });
+        assert_eq!(
+            lights[2].look,
+            Look { on: false, effect: Effect::Solid, color: 0x0000_00FF, brightness: 80, speed: 100, tinted: false }
+        );
         edit(&mut lights, "light:case", Edit::Brightness(0));
-        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 1, speed: 100 });
+        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 1, speed: 100, tinted: false });
+    }
+
+    #[test]
+    fn scenes_take_a_colour_and_give_it_back() {
+        let mut lights = sample();
+        let key = "light:mouse";
+        edit(&mut lights, key, Edit::Effect(Effect::Aurora));
+        assert!(!lights[1].look.shows_color());
+        edit(&mut lights, key, Edit::Color(0x0000_00FF));
+        assert_eq!((lights[1].look.effect, lights[1].look.is_tinted()), (Effect::Aurora, true));
+        assert_eq!(lights[1].look.left().color, 0x0000_00FF);
+        assert_eq!(Look::from_json(&lights[1].look.to_json()), Some(lights[1].look));
+        // The same scene once more keeps it, another one starts in its own colours.
+        edit(&mut lights, key, Edit::Effect(Effect::Aurora));
+        assert!(lights[1].look.is_tinted());
+        edit(&mut lights, key, Edit::OwnColors);
+        assert!(!lights[1].look.is_tinted() && edit(&mut lights, key, Edit::OwnColors).is_empty());
+        edit(&mut lights, key, Edit::Color(0x0000_FF00));
+        edit(&mut lights, key, Edit::Effect(Effect::Ocean));
+        assert!(!lights[1].look.is_tinted());
+        // One that always shows the colour needs no tint.
+        edit(&mut lights, key, Edit::Effect(Effect::Comet));
+        edit(&mut lights, key, Edit::Color(0x0000_FF00));
+        assert!(!lights[1].look.tinted && lights[1].look.shows_color());
+        // Only the keyboard shows key presses.
+        assert_eq!(edit(&mut lights, ALL, Edit::Effect(Effect::Keys)).len(), 1);
+        assert_eq!(
+            Look::from_json(&json!({ "on": true, "effect": "sky", "color": 1, "brightness": 9 })).map(|l| (l.speed, l.tinted)),
+            Some((100, false))
+        );
     }
 
     #[test]
@@ -879,7 +947,7 @@ mod tests {
         let mut lights = sample();
         lights[2].look = Look::UNTOUCHED;
         edit(&mut lights, "light:case", Edit::Brightness(40));
-        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x00FF_FFFF, brightness: 40, speed: 100 });
+        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x00FF_FFFF, brightness: 40, speed: 100, tinted: false });
         // But switching it off and on does not.
         lights[2].look = Look::UNTOUCHED;
         edit(&mut lights, "light:case", Edit::Power(false));
@@ -912,7 +980,7 @@ mod tests {
     #[test]
     fn looks_round_trip_through_the_settings() {
         for (effect, _) in Effect::NAMES {
-            let look = Look { on: false, effect, color: 0x0012_3456, brightness: 7, speed: 100 };
+            let look = Look { on: false, effect, color: 0x0012_3456, brightness: 7, speed: 100, tinted: false };
             assert_eq!(Look::from_json(&look.to_json()), Some(look));
         }
         assert_eq!(Look::from_json(&json!({ "on": true })), None);
@@ -921,7 +989,7 @@ mod tests {
 
     #[test]
     fn levels_and_dimmed_colours() {
-        let look = Look { on: true, effect: Effect::Solid, color: 0x0000_80FF, brightness: 50, speed: 100 };
+        let look = Look { on: true, effect: Effect::Solid, color: 0x0000_80FF, brightness: 50, speed: 100, tinted: false };
         assert_eq!(look.rgb(), [0xFF, 0x80, 0x00]);
         assert_eq!(look.dimmed(), [0x80, 0x40, 0x00]);
         assert_eq!((look.level(255), Look { brightness: 100, ..look }.level(255), Look { brightness: 1, ..look }.level(4)), (128, 255, 1));
@@ -955,7 +1023,7 @@ mod tests {
 
     #[test]
     fn found_lights_show_what_is_known() {
-        let blue = Look { on: true, effect: Effect::Solid, color: 0x00FF_0000, brightness: 30, speed: 100 };
+        let blue = Look { on: true, effect: Effect::Solid, color: 0x00FF_0000, brightness: 30, speed: 100, tinted: false };
         assert_eq!(worker(None).found().lights[0].look, Look::UNTOUCHED);
         let mut chosen = worker(None);
         chosen.chosen.insert("light:test".into(), blue);

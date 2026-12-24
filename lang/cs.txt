@@ -463,3 +463,6 @@ Speed = Rychlost
 Effects = Efekty
 No lights found = Nenalezeno žádné osvětlení
 For the wave and the scenes = Pro vlnu a scény
+Key presses = Stisky kláves
+Keys flare up when you press them. GearBar does not store what you type. = Klávesy se při stisku rozzáří. GearBar neukládá, co píšete.
+The scene's own colours = Vlastní barvy scény

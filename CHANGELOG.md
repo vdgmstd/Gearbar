@@ -9,12 +9,15 @@ matching GitHub release.
 
 ### Added
 
-- **Lighting**: control the lights of keyboards, mice, motherboards, case fans and hubs from the flyout. Switch,
-  brightness, any colour, ready colours, breathing and rainbow, for one light or all at once. The choice is
+- **Lighting**: control the lights of keyboards, mice, motherboards, case fans and hubs. The flyout has a switch for all of
+  them and opens a window that shows them on a small moving picture of the desk: switch, brightness, any colour, ready colours, breathing and rainbow, for one light or all at once. The choice is
   remembered and shown again after a restart, after sleep and when a device comes back.
 - **Light scenes** GearBar draws itself, one picture over the keyboard, the mouse and the case: *Aurora*, *Campfire*,
   *Ocean*, *Thunderstorm*, *Fireflies*, *Comet*, *Heartbeat*, *Sky* (follows the time of day) and *Charge level* (shows
-  the lowest battery), plus a *Wave*. For Razer devices and Windows Dynamic Lighting; they move while GearBar runs.
+  the lowest battery), plus a *Wave*. Each has a speed and can be shown in a picked colour. For Razer devices and Windows
+  Dynamic Lighting; they move while GearBar runs.
+- The scene *Key presses*: keys flare up when they are pressed, on keyboards with a light under each key. GearBar listens to
+  the keyboard only while it is on and stores nothing of it.
 - The *Lighting* section folds, like *Disconnected devices*.
 - Lighting drivers for Windows Dynamic Lighting, Razer, ASUS ROG / TUF, SteelSeries, Logitech G, NZXT, Lian Li,
   Cooler Master and HyperX. Confirmed on a Razer BlackWidow V4 Pro, a Razer Basilisk V3 Pro and a Gigabyte

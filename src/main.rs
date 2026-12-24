@@ -17,6 +17,7 @@ mod frame_capture;
 mod hid_wake;
 mod history;
 mod hover_card;
+mod key_input;
 mod lighting_window;
 mod preferences;
 mod raw_wake;

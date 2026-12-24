@@ -58,7 +58,7 @@ without vendor apps running in the background.
 | 🔔 **Low-battery alerts** | One Windows notification per discharge at 5, 10, 15, 20 or 25 %. |
 | 🎧 **Audio controls** | Mute headphones and microphone per device, allow or block them in Windows. *Fix Bluetooth sound quality* keeps Bluetooth headphones in stereo instead of hands-free mode. |
 | 🖱️ **Mouse controls** | Pointer speed and *Enhance pointer precision* right under the mouse. |
-| 💡 **Lighting** | Switch, brightness, any colour, breathing, rainbow and scenes such as an aurora or a campfire for keyboards, mice, motherboards, case fans and hubs, one by one or all at once, without vendor software. See [which devices](#lighting). |
+| 💡 **Lighting** | Switch, brightness, any colour, breathing, rainbow, scenes such as an aurora or a campfire, and keys that flare up as you type, for keyboards, mice, motherboards, case fans and hubs, one by one or all at once, without vendor software. See [which devices](#lighting). |
 | ✏️ **Make it yours** | Rename devices, pick icons, hide devices from the taskbar, drag to reorder, join two connections of one device. |
 | 🧩 **About 100 native drivers** | HID, Bluetooth LE and XInput readers for Logitech, Razer, SteelSeries, HyperX, Corsair, ASUS ROG, Sony, AirPods, Keychron and many more, plus a generic fallback. |
 | ➕ **Add wireless device** | A guided setup that learns the battery report of a device GearBar does not know yet. |
@@ -118,13 +118,15 @@ At the bottom of the flyout:
 - **Settings**: opens the settings window.
 - **📌 Pin** keeps the flyout open while you work.
 
-**Lighting** lists the lights GearBar can control. The switch turns a light off and on; a click on the row opens its
-brightness, colours and effects. *All lights* changes every light at once. GearBar remembers what you chose and shows
-it again after a restart, after sleep and when a device comes back; lights you never touched are left alone.
+**Lighting** switches all lights off and on. *Set up lighting* opens a window with every light GearBar can control:
+brightness, colour, effects and scenes, shown on a small moving picture of your desk, for one light or for all at once.
+GearBar remembers what you chose and shows it again after a restart, after sleep and when a device comes back; lights you
+never touched are left alone.
 
 *Scenes* and *Wave* are one picture over all your lights: a comet leaves the keyboard, passes the mouse and ends in the
-case. *Sky* follows the time of day, *Charge level* shows the lowest battery of your devices. GearBar draws them, so they move
-only while it runs; when it closes, one of their colours stays. They work on Razer devices and on everything with Windows
+case. *Sky* follows the time of day, *Charge level* shows the lowest battery of your devices, and with *Key presses* the keys of
+a keyboard with a light under each key flare up as you type. Every scene has a speed, and can be shown in a colour you pick.
+GearBar draws them, so they move only while it runs; when it closes, one of their colours stays. They work on Razer devices and on everything with Windows
 Dynamic Lighting. A maker's program that lights the same device, such as Razer Synapse, can interfere.
 
 *Disconnected devices* keeps the last known level of devices that are switched off.
@@ -279,6 +281,9 @@ Versions up to 1.4.7 do not update themselves: install the next one by hand once
 GearBar does not collect telemetry and does not need an account. It connects to GitHub to look for updates and to
 download them (switch it off in *Settings → System*), and to local vendor services on `127.0.0.1` (Logitech G HUB,
 SteelSeries GG) when they are installed. Nothing about you or your devices is sent.
+
+GearBar listens to the keyboard only while a light shows the scene *Key presses*. It uses which key it was to light that key
+and keeps the time of its last press in memory; what you type is not stored, logged or sent.
 
 ---
 
