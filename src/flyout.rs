@@ -639,7 +639,7 @@ fn open(
         let brand = crate::app_icon::load();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
             lpfnWndProc: Some(flyout_proc),
             hInstance: instance.map(|h| h.into()).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -2477,6 +2477,8 @@ pub fn set_lights(lights: &[Light]) {
     } else {
         // The rows below move: neither a rename field nor a dragged row would follow.
         cancel_edit();
+        // Its opening glide would put the window back at its old place.
+        crate::anim::finish(window);
         fit_to_content(window);
     }
 }
@@ -2528,9 +2530,16 @@ fn slide(window: HWND, x: i32, drag: &SliderDrag, save: bool) {
     }
 }
 
-/// The flyout closes under a dragged slider: the last value stays.
+/// Ends a drag without a release (the flyout closes under it, or missed it): the last value stays.
 fn finish_slide() {
-    let Some(SliderDrag::Brightness(key, ..) | SliderDrag::Hue(key, ..)) = SLIDER_DRAG.take() else { return };
+    let key = match SLIDER_DRAG.take() {
+        Some(SliderDrag::Brightness(key, ..) | SliderDrag::Hue(key, ..)) => key,
+        Some(SliderDrag::Speed(..)) => {
+            gearbar::pointer::set_speed(POINTER.get().speed, true);
+            return;
+        }
+        None => return,
+    };
     let looks: Looks = LIGHTS.with(|l| {
         l.borrow().iter().filter(|light| key == lighting::ALL || light.key == key).map(|light| (light.key.clone(), light.look)).collect()
     });
@@ -3665,13 +3674,6 @@ fn device_index_at(y: i32) -> Option<usize> {
     found
 }
 
-fn device_hit_at(index: usize) -> Option<RowHit> {
-    let hits = HITS.take();
-    let hit = hits.iter().filter(|h| h.device_key.is_some()).nth(index).cloned();
-    HITS.set(hits);
-    hit
-}
-
 fn dragging_row() -> bool {
     ROW_DRAG.with(|d| d.borrow().is_some())
 }
@@ -3715,9 +3717,11 @@ fn update_row_drag(window: HWND, point: POINT) -> bool {
     let grab = ROW_DRAG.with(|d| d.borrow().as_ref().map(|drag| drag.grab_offset_y).unwrap_or(s(ROW) / 2));
     let aim_y = point.y - grab + s(ROW) / 2;
     let to = device_index_at(aim_y).unwrap_or_else(|| {
-        // Past first/last row: clamp to ends so drop still works at edges.
-        let first_top = device_hit_at(0).map(|h| h.top).unwrap_or(0);
-        if aim_y < first_top { 0 } else { count - 1 }
+        // Between two sections (or lights) or past an end: after the rows above.
+        let hits = HITS.take();
+        let above = hits.iter().filter(|hit| hit.device_key.is_some() && hit.bottom <= aim_y).count();
+        HITS.set(hits);
+        above.min(count - 1)
     });
     // A device moves only inside its own section.
     let (first, last) = VIEW.with(|v| v.borrow().as_ref().map(|view| group_range(&view.readings, from))).unwrap_or((from, from));
@@ -4843,12 +4847,15 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                     TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut track);
                 if let Some(drag) = SLIDER_DRAG.with(|d| d.borrow().clone()) {
-                    // The release can be lost to another window: end the drag here then.
-                    let held = wparam.0 & 0x0001 != 0; // MK_LBUTTON
-                    if !held {
-                        SLIDER_DRAG.set(None);
+                    // The release can be lost to another window: the drag ends here then,
+                    // where the slider was last.
+                    if wparam.0 & 0x0001 != 0 {
+                        // MK_LBUTTON
+                        slide(window, point.x, &drag, false);
+                    } else {
+                        finish_slide();
+                        let _ = InvalidateRect(Some(window), None, false);
                     }
-                    slide(window, point.x, &drag, !held);
                     crate::tooltip::hide();
                 } else if ROW_DRAG.with(|d| d.borrow().is_some()) {
                     let _ = update_row_drag(window, point);
