@@ -23,9 +23,12 @@ use gearbar::audio_endpoints::{self as audio, DeviceAudio, Flow};
 use gearbar::device::DeviceStatus;
 use gearbar::i18n::{tr, trf};
 use gearbar::icons::{self, Icon};
+use gearbar::lighting::{self, Edit, Light, Looks};
 use gearbar::ui_fonts;
 use gearbar::util::wide;
 
+use crate::fluent::{blend, on_surface};
+use crate::slider::{self, Slider};
 use crate::{chart, dpi, estimate, history, preferences::DisplayPlacement, setup, soft_shadow, strip};
 
 const CLASS: PCWSTR = w!("GearBarFlyout");
@@ -66,6 +69,9 @@ const AUDIO_ROW: i32 = 36;
 /// Section header above each group of devices (Audio, Mice and keyboards, ...).
 const GROUP_H: i32 = 32;
 const PILL_H: i32 = 28;
+/// The button under the lights' switch that opens the lighting window.
+const LIGHTS_BUTTON: i32 = 32;
+const LIGHTS_BUTTON_ROW: i32 = 44;
 const PAIR_GAP: i32 = 4;
 const PILL_GAP: i32 = 12;
 const SETTINGS_WIDTH: i32 = 280;
@@ -139,6 +145,8 @@ pub enum Action {
     SetKeepLast(u8),
     /// Flyout → the "Disconnected devices" section folded (false) or unfolded (true).
     SetOfflineOpen(bool),
+    /// Flyout → the "Lighting" section folded (false) or unfolded (true).
+    SetLightsOpen(bool),
     /// Flyout → a device's options folded (false) or unfolded (true).
     SetExpanded {
         key: String,
@@ -146,6 +154,8 @@ pub enum Action {
     },
     /// Flyout footer → open the settings window.
     OpenSettings,
+    /// Flyout → open the lighting window, or close it.
+    ToggleLighting,
     /// Settings window → "Fix Bluetooth sound quality" on / off.
     ToggleBluetoothSoundFix,
     /// Flyout → the user allowed (true) or did not allow (false) a Bluetooth device's microphone:
@@ -154,6 +164,19 @@ pub enum Action {
         key: String,
         allowed: bool,
     },
+    /// Flyout and lighting window → looks chosen for lights; `settled` is false while a slider is still dragged.
+    SetLights {
+        looks: Looks,
+        settled: bool,
+    },
+    /// Settings window → look for updates by itself on / off.
+    ToggleUpdateCheck,
+    /// Settings window → install updates by itself on / off.
+    ToggleUpdateInstall,
+    /// Settings window → save a backup to a file / restore one / show the automatic ones.
+    SaveBackup,
+    RestoreBackup,
+    OpenBackups,
     /// Manual update check, or install when a release is already queued.
     CheckUpdates,
     Exit,
@@ -192,13 +215,19 @@ pub struct SettingsState {
     pub custom_icons: BTreeSet<String>,
     /// The flyout's "Disconnected devices" section is unfolded.
     pub offline_open: bool,
+    /// The "Lighting" section is unfolded.
+    pub lights_open: bool,
     /// Devices whose options are unfolded.
     pub expanded: BTreeSet<String>,
     /// "Fix Bluetooth sound quality" is on.
     pub bt_sound_fix: bool,
+    pub update_check: bool,
+    pub update_install: bool,
+    /// The backup buttons work: not with `--demo`, which leaves everything as it is.
+    pub backup: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RowHit {
     top: i32,
     bottom: i32,
@@ -235,12 +264,15 @@ enum OptionHit {
     Disconnect(RECT),
     /// "Remove": unpairs the device from Windows (after asking).
     Remove(RECT),
+    /// A light's switch.
+    LightPower(RECT),
 }
 
 impl OptionHit {
     fn rect(&self) -> RECT {
         match *self {
             OptionHit::Speed { rect, .. } | OptionHit::Precision(rect) | OptionHit::Disconnect(rect) | OptionHit::Remove(rect) => rect,
+            OptionHit::LightPower(rect) => rect,
         }
     }
 }
@@ -282,6 +314,8 @@ enum ChromeHit {
     Pin,
     /// The "Disconnected devices" header.
     FoldOffline,
+    /// The "Lighting" header.
+    FoldLights,
 }
 
 struct EditState {
@@ -401,11 +435,16 @@ thread_local! {
     static PICKER_ANIM: Cell<Option<(f32, bool)>> = const { Cell::new(None) };
     /// The "Disconnected devices" section folding or unfolding: how much of it shows (0-1).
     static OFFLINE_ANIM: Cell<Option<f32>> = const { Cell::new(None) };
+    /// The same for the "Lighting" section.
+    static LIGHTS_OPEN: Cell<bool> = const { Cell::new(true) };
+    static LIGHTS_ANIM: Cell<Option<f32>> = const { Cell::new(None) };
     /// How far the device list is scrolled when it does not fit the screen (the header and the
     /// command bar stay put).
     static LIST_SCROLL: Cell<i32> = const { Cell::new(0) };
     /// The pointer-speed slider's track (left, right) while its thumb is being dragged.
     static SLIDER_DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// The lights of the "Lighting" section (`set_lights`).
+    static LIGHTS: RefCell<Vec<Light>> = const { RefCell::new(Vec::new()) };
     /// The open icon picker, its buttons and card (for hit tests) and its search box's place.
     static PICKER: RefCell<Option<IconPicker>> = const { RefCell::new(None) };
     static PICKER_HITS: Cell<Vec<PickHit>> = const { Cell::new(Vec::new()) };
@@ -503,7 +542,7 @@ fn close_settings_panel() {
         unsafe {
             let _ = KillTimer(Some(parent), SETTINGS_HOVER_TIMER);
             let _ = KillTimer(Some(parent), SETTINGS_CLOSE_TIMER);
-            let _ = SetCapture(parent);
+            rest_capture(parent);
         }
     }
 }
@@ -513,6 +552,7 @@ pub fn close() {
     if !hwnd.is_invalid() {
         destroy_edit(false);
         ROW_DRAG.with(|d| *d.borrow_mut() = None);
+        finish_slide();
         INSERT_Y.set(-1);
         close_settings_panel();
         unsafe {
@@ -599,7 +639,7 @@ fn open(
         let brand = crate::app_icon::load();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
             lpfnWndProc: Some(flyout_proc),
             hInstance: instance.map(|h| h.into()).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -656,6 +696,7 @@ fn open(
         // Widget on the left → flyout opens rightward; on the right → leftward (tray side).
         let open_right = settings.cascade_open_right;
         OFFLINE_OPEN.set(settings.offline_open);
+        LIGHTS_OPEN.set(settings.lights_open);
         LIST_SCROLL.set(0);
         EXPANDED.with(|set| *set.borrow_mut() = settings.expanded.clone());
         POINTER.set(gearbar::pointer::read());
@@ -673,7 +714,8 @@ fn open(
             WS_EX_APPWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             CLASS,
             PCWSTR(title.as_ptr()),
-            WS_POPUP,
+            // The frames leave the boxes to type in alone.
+            WS_POPUP | WS_CLIPCHILDREN,
             x,
             y,
             width,
@@ -704,7 +746,7 @@ fn open(
         // The frame capture test shows the flyout without taking focus or the mouse.
         if !cfg!(test) || !PASSIVE.get() {
             let _ = SetForegroundWindow(window);
-            let _ = SetCapture(window);
+            rest_capture(window);
             let _ = SetTimer(Some(window), OUTSIDE_TIMER, 50, None);
         }
         let _ = InvalidateRect(Some(window), None, false);
@@ -729,7 +771,7 @@ fn content_height(readings: &[DeviceStatus], audio: &HashMap<String, DeviceAudio
             readings.iter().filter(|r| row_shown(r)).partition(|r| group_of(r) == OFFLINE_GROUP);
         online.iter().map(|r| row_height(audio, r)).sum::<i32>() + offline_shown(offline.iter().map(|r| row_height(audio, r)).sum())
     };
-    s(HEADER) + group_count(readings) * s(GROUP_H) + rows + s(FOOTER)
+    s(HEADER) + group_count(readings) * s(GROUP_H) + rows + lights_height() + s(FOOTER)
 }
 
 /// The flyout's size; taller while the icon picker needs more room than the list gives it, but
@@ -764,9 +806,29 @@ fn max_list_scroll(client_h: i32) -> i32 {
 
 /// A device row, with its options under it while they are unfolded.
 fn row_height(audio: &HashMap<String, DeviceAudio>, reading: &DeviceStatus) -> i32 {
-    let shown = FOLD_ANIM.with(|anim| anim.borrow().as_ref().filter(|(key, _, _)| *key == reading.key).map(|(_, part, _)| *part));
-    let part = shown.unwrap_or(if expanded(&reading.key) { 1.0 } else { 0.0 });
-    s(ROW) + (options_height(audio, reading) as f32 * part).round() as i32
+    s(ROW) + (options_height(audio, reading) as f32 * unfolded_part(&reading.key)).round() as i32
+}
+
+/// How much of the options of the row `key` shows (0-1).
+fn unfolded_part(key: &str) -> f32 {
+    let shown = FOLD_ANIM.with(|anim| anim.borrow().as_ref().filter(|(k, _, _)| k == key).map(|(_, part, _)| *part));
+    shown.unwrap_or(if expanded(key) { 1.0 } else { 0.0 })
+}
+
+/// The light in the "Lighting" section: the only one, or all at once.
+fn main_light() -> Option<Light> {
+    LIGHTS.with(|l| crate::lighting_window::rows(&l.borrow()).into_iter().next())
+}
+
+/// The whole "Lighting" section: its header, the switch and the button; nothing without lights.
+fn lights_height() -> i32 {
+    if LIGHTS.with(|l| l.borrow().is_empty()) { 0 } else { s(GROUP_H) + lights_shown(s(ROW) + s(LIGHTS_BUTTON_ROW)) }
+}
+
+/// How much of the "Lighting" rows' height shows: all, nothing, or part while they fold.
+fn lights_shown(rows: i32) -> i32 {
+    let part = LIGHTS_ANIM.get().unwrap_or(if LIGHTS_OPEN.get() { 1.0 } else { 0.0 });
+    (rows as f32 * part).round() as i32
 }
 
 /// Whether the device has options to unfold: the headphones / microphone buttons, the mouse's.
@@ -865,22 +927,6 @@ fn read_audio(readings: &[DeviceStatus]) -> HashMap<String, DeviceAudio> {
     audio::snapshot(&owners)
 }
 
-/// A colour made for the flyout's background, moved by as much as `surface` differs from it (a
-/// button on a hovered row: a step lighter, like the row).
-fn on_surface(color: u32, surface: u32) -> u32 {
-    let base = theme().bg;
-    let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as i32;
-    let mix = |shift: u32| ((ch(color, shift) + ch(surface, shift) - ch(base, shift)).clamp(0, 255) as u32) << shift;
-    mix(0) | mix(8) | mix(16)
-}
-
-/// `a` moved `t` of the way to `b` (0x00BBGGRR colours).
-fn blend(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as f32;
-    let mix = |shift: u32| ((ch(a, shift) + (ch(b, shift) - ch(a, shift)) * t).round() as u32) << shift;
-    mix(0) | mix(8) | mix(16)
-}
-
 fn output_label(reading: &DeviceStatus) -> String {
     if reading.icon().sound_output() == Icon::Speaker { tr("Speaker") } else { tr("Headphones") }
 }
@@ -936,13 +982,19 @@ fn content_width(anchor: POINT, readings: &[DeviceStatus], audio: &HashMap<Strin
                 pill_width(measure_text(hdc, &output_label(reading))) + s(PILL_GAP) + pill_width(measure_text(hdc, &tr("Microphone")));
             audio_need = audio_need.max(s(PAD) + pills + s(PAD));
         }
+        // Lighting: icon, name and switch; the button.
+        let button_need = 2 * s(PAD) + footer_button_width(measure_text(hdc, &lights_button_label()));
+        let _ = SelectObject(hdc, title.into());
+        let light_need =
+            main_light().map_or(0, |light| (text_column() + measure_text(hdc, &light.name) + s(EYE_GAP) + s(40) + s(PAD)).max(button_need));
+        let _ = SelectObject(hdc, body.into());
         // The icon picker's "Detect automatically" button: icon and label with a gap either side.
         let picker_need = 2 * s(PAD) + 2 * s(PICKER_INSET) + footer_button_width(measure_text(hdc, &tr("Detect automatically")));
         let _ = DeleteObject(title.into());
         let _ = DeleteObject(body.into());
         let _ = ReleaseDC(None, hdc);
         let device_need = fixed + device_longest;
-        let want = device_need.max(footer_need).max(audio_need).max(picker_need).max(s(MIN_WIDTH));
+        let want = device_need.max(footer_need).max(audio_need).max(light_need).max(picker_need).max(s(MIN_WIDTH));
         want.min(max_client).max(s(280))
     }
 }
@@ -1027,7 +1079,7 @@ fn icon_font(size: i32) -> HFONT {
     ui_fonts::icons(-size)
 }
 
-fn fit_name(hdc: HDC, name: &str, max_w: i32) -> String {
+pub fn fit_name(hdc: HDC, name: &str, max_w: i32) -> String {
     if max_w <= 0 {
         return String::new();
     }
@@ -1131,7 +1183,7 @@ fn settings_rows(view: &View) -> Vec<SettingsRow> {
     let settings = &view.settings;
     let low_label = format!("{}: {}%", tr("Low Battery Notification"), view.low_battery);
     let update_label = if settings.update_ready { tr("Install update") } else { tr("Check for updates...") };
-    let mut rows = vec![
+    vec![
         (SettingsItem::ShowWidgetOn, tr("Show widget on"), false, true, false, true, false),
         (SettingsItem::ToggleWidget, tr("Show on the taskbar"), settings.widget, false, true, true, false),
         (SettingsItem::ToggleStartup, tr("Start with Windows"), settings.startup, false, true, true, false),
@@ -1142,11 +1194,7 @@ fn settings_rows(view: &View) -> Vec<SettingsRow> {
         (SettingsItem::ShowLanguage, tr("Language"), false, true, false, true, false),
         (SettingsItem::CheckUpdates, update_label, false, false, false, !settings.busy, false),
         (SettingsItem::Exit, tr("Exit"), false, false, false, true, false),
-    ];
-    if !crate::updater::ENABLED {
-        rows.retain(|row| row.0 != SettingsItem::CheckUpdates);
-    }
-    rows
+    ]
 }
 
 /// TextOut y for a label in a settings / menu row starting at `row_top` (font already selected).
@@ -1261,7 +1309,9 @@ fn paint_placed(window: HWND, view: &View, place: Option<(i32, i32, i32, i32)>) 
         place_search_edit(window);
         sync_tips(window, &tips);
 
-        crate::fluent::present(window, hdc, memory, bits, client.right, client.bottom);
+        // The search box inside its outline, like the EDIT in it.
+        let solid = PICKER_SEARCH.get().map(|r| RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 });
+        crate::fluent::present_around(window, hdc, memory, bits, client.right, client.bottom, solid);
         let _ = ReleaseDC(Some(window), hdc);
         // What is on screen is this frame: drop the repaint the resize asked for.
         let _ = ValidateRect(Some(window), None);
@@ -1297,6 +1347,9 @@ fn use_layered_updates(window: HWND) -> bool {
             crate::anim::layered_updates(window, !child_shown);
             if !child_shown {
                 SetWindowLongPtrW(window, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            } else if let Ok(child) = GetWindow(window, GW_CHILD) {
+                // What it has drawn so far went with the layered picture.
+                let _ = InvalidateRect(Some(child), None, true);
             }
         }
     }
@@ -1373,10 +1426,16 @@ fn render(memory: HDC, client: RECT, view: &View) -> (Vec<RowHit>, Vec<TipHit>) 
         let mut picker_at: Option<(RECT, DeviceStatus)> = None;
         // While "Disconnected devices" folds or unfolds, its rows show only down to here.
         let mut offline_clip: Option<(i32, i32)> = None;
+        let mut lights_drawn = false;
         for (index, reading) in readings.iter().enumerate() {
             let group = group_of(reading);
             if previous_group != Some(group) {
                 previous_group = Some(group);
+                // "Lighting" goes between the devices in use and "Disconnected devices".
+                if group == OFFLINE_GROUP {
+                    y = draw_lights(memory, title, body, group_font, y, client.right, hover, &mut hits, &mut tips);
+                    lights_drawn = true;
+                }
                 if group == OFFLINE_GROUP && OFFLINE_ANIM.get().is_some() {
                     let start = y + s(GROUP_H);
                     let rows: i32 = readings.iter().filter(|r| group_of(r) == OFFLINE_GROUP).map(|r| row_height(audio, r)).sum();
@@ -1548,6 +1607,9 @@ fn render(memory: HDC, client: RECT, view: &View) -> (Vec<RowHit>, Vec<TipHit>) 
             y = bottom;
             hits.retain(|hit| hit.top < bottom);
             tips.retain(|tip| tip.rect.top < bottom);
+        }
+        if !lights_drawn {
+            y = draw_lights(memory, title, body, group_font, y, client.right, hover, &mut hits, &mut tips);
         }
         let _ = RestoreDC(memory, list_clip);
         // Rows scrolled out of sight keep their places in the list (hover goes by index) but
@@ -1980,8 +2042,8 @@ fn draw_device(
         let batt_rect = RECT { left: batt_x - s(2), top: y, right: client_w - s(PAD) + s(2), bottom: y + row_h };
 
         // The options' chevron, like the "Disconnected devices" header's: right when folded,
-        // down when unfolded.
-        let fold_rect = fold.map(|open| {
+        // down when unfolded. The rename box takes its place.
+        let fold_rect = fold.filter(|_| !editing).map(|open| {
             let chevron = if open { Icon::ChevronDown } else { Icon::ChevronRight };
             icons::draw(hdc, chevron, fold_x, btn_y, btn, COLORREF(theme().icon));
             RECT { left: fold_x - hit_pad, top: btn_y - hit_pad, right: fold_x + btn + hit_pad, bottom: btn_y + btn + hit_pad }
@@ -2081,6 +2143,162 @@ fn disconnect_device(key: &str) {
     });
 }
 
+/// The "Lighting" section from `y`: its header, then a row per light. Returns where it ends.
+fn draw_lights(
+    hdc: HDC,
+    title: HFONT,
+    body: HFONT,
+    group_font: HFONT,
+    mut y: i32,
+    client_w: i32,
+    hover: usize,
+    hits: &mut Vec<RowHit>,
+    tips: &mut Vec<TipHit>,
+) -> i32 {
+    let Some(light) = main_light() else { return y };
+    // A button over the whole width, like "Disconnected devices".
+    if hover == hits.len() {
+        fill_hover(hdc, y, s(GROUP_H), client_w);
+    }
+    let count = LIGHTS.with(|l| l.borrow().len());
+    draw_fold_header(hdc, group_font, y, client_w, &tr("Lighting"), count, LIGHTS_OPEN.get());
+    hits.push(RowHit { top: y, bottom: y + s(GROUP_H), chrome: Some(ChromeHit::FoldLights), hoverable: true, ..Default::default() });
+    y += s(GROUP_H);
+    let end = y + lights_shown(s(ROW) + s(LIGHTS_BUTTON_ROW));
+    if end == y {
+        return end;
+    }
+    let (first_hit, first_tip) = (hits.len(), tips.len());
+    let folding = unsafe { SaveDC(hdc) };
+    unsafe {
+        let _ = IntersectClipRect(hdc, 0, 0, client_w, end);
+    }
+    let power = draw_light(hdc, title, body, y, client_w, &light, BUTTON_HOVER.get());
+    tips.push(TipHit { rect: power, tip: if light.look.on { tr("Turn off") } else { tr("Turn on") } });
+    hits.push(RowHit { top: y, bottom: y + s(ROW), options: vec![OptionHit::LightPower(power)], ..Default::default() });
+    y += s(ROW);
+    let button = RECT { left: s(PAD), top: y, right: client_w - s(PAD), bottom: y + s(LIGHTS_BUTTON) };
+    draw_lights_button(hdc, body, button, hover == hits.len());
+    hits.push(RowHit {
+        top: button.top,
+        bottom: button.bottom,
+        left: button.left,
+        right: button.right,
+        action: Some(Action::ToggleLighting),
+        hoverable: true,
+        ..Default::default()
+    });
+    unsafe {
+        let _ = RestoreDC(hdc, folding);
+    }
+    // While the section folds, only what shows can be hit.
+    let mut index = 0;
+    hits.retain(|hit| {
+        index += 1;
+        index <= first_hit || hit.bottom <= end
+    });
+    let mut index = 0;
+    tips.retain(|tip| {
+        index += 1;
+        index <= first_tip || tip.rect.bottom <= end
+    });
+    end
+}
+
+fn lights_button_label() -> String {
+    if crate::lighting_window::is_open() { tr("Close lighting settings") } else { tr("Set up lighting") }
+}
+
+/// The button that opens the lighting window, or closes it.
+fn draw_lights_button(hdc: HDC, font: HFONT, rect: RECT, hovered: bool) {
+    let palette = theme();
+    crate::fluent::outline_round(hdc, rect, s(4), if hovered { palette.card_hover } else { palette.button }, palette.divider);
+    let glyph = s(EYE_SIZE);
+    let center = (rect.top + rect.bottom) / 2;
+    unsafe {
+        let _ = SelectObject(hdc, font.into());
+        SetTextColor(hdc, COLORREF(palette.text));
+        let label = fit_name(hdc, &lights_button_label(), rect.right - rect.left - glyph - 3 * s(ICON_TEXT_GAP));
+        let width = glyph + s(ICON_TEXT_GAP) + measure_text(hdc, &label);
+        let x = (rect.left + rect.right - width) / 2;
+        icons::draw(hdc, Icon::Light, x, center - glyph / 2, glyph, COLORREF(palette.icon));
+        let _ = TextOutW(hdc, x + glyph + s(ICON_TEXT_GAP), ui_fonts::cap_centered_y(hdc, center), &wide(&label));
+    }
+}
+
+/// The lights' row: icon, name, what they do and the switch, whose hit area is returned.
+fn draw_light(hdc: HDC, title: HFONT, body: HFONT, y: i32, client_w: i32, light: &Light, hover: Option<RECT>) -> RECT {
+    let (name_y, status_y, _) = row_text(hdc, title, body, y);
+    let on = light.look.on;
+    let mid = y + s(ROW) / 2;
+    let pad = s(4);
+    let right = client_w - s(PAD);
+    let power = RECT { left: right - s(40) - pad, top: mid - s(10) - pad, right: right + pad, bottom: mid + s(10) + pad };
+    let max = (power.left - s(EYE_GAP) - text_column()).max(s(24));
+    let palette = theme();
+    icons::draw_device(
+        hdc,
+        crate::lighting_window::light_icon(light),
+        s(PAD),
+        y + (s(ROW) - s(DEVICE_ICON)) / 2,
+        s(DEVICE_ICON),
+        COLORREF(if on { palette.icon } else { palette.icon_muted }),
+    );
+    unsafe {
+        let _ = SelectObject(hdc, title.into());
+        SetTextColor(hdc, COLORREF(if on { palette.text } else { palette.text_muted }));
+        let name = fit_name(hdc, &light.name, max);
+        let _ = TextOutW(hdc, text_column(), name_y, &wide(&name));
+        let _ = SelectObject(hdc, body.into());
+        SetTextColor(hdc, COLORREF(if on { palette.text_secondary } else { palette.text_muted }));
+        let status = fit_name(hdc, &crate::lighting_window::light_status(light), max);
+        let _ = TextOutW(hdc, text_column(), status_y, &wide(&status));
+    }
+    crate::fluent::draw_toggle(hdc, right, mid, on, hover == Some(power), s);
+    power
+}
+
+/// Shows the lights found; also called while the flyout is closed, for its next opening.
+pub fn set_lights(lights: &[Light]) {
+    if LIGHTS.with(|l| *l.borrow() == lights) {
+        return;
+    }
+    let before = lights_height();
+    LIGHTS.with(|l| *l.borrow_mut() = lights.to_vec());
+    let window = WINDOW.get();
+    if window.is_invalid() {
+        return;
+    }
+    if lights_height() == before {
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+    } else {
+        // The rows below move: neither a rename field nor a dragged row would follow.
+        cancel_edit();
+        // Its opening glide would put the window back at its old place.
+        crate::anim::finish(window);
+        fit_to_content(window);
+    }
+}
+
+/// Switches the lights of the "Lighting" section off or on.
+fn switch_lights(window: HWND) {
+    let Some(light) = main_light() else { return };
+    let looks: Looks = LIGHTS.with(|l| lighting::edit(&mut l.borrow_mut(), &light.key, Edit::Power(!light.look.on)));
+    emit(Action::SetLights { looks, settled: true });
+    unsafe {
+        let _ = InvalidateRect(Some(window), None, false);
+    }
+}
+
+/// Ends a drag without a release (the flyout closes under it, or missed it): the last value stays.
+fn finish_slide() {
+    if SLIDER_DRAG.take().is_some() {
+        gearbar::pointer::set_speed(POINTER.get().speed, true);
+    }
+}
+
 fn draw_mouse_options(
     hdc: HDC,
     font: HFONT,
@@ -2106,33 +2324,12 @@ fn draw_mouse_options(
         let label = tr("Pointer speed");
         SetTextColor(hdc, COLORREF(palette.text));
         let _ = TextOutW(hdc, left, ui_fonts::cap_centered_y(hdc, c), &wide(&label));
-        let thumb = s(20);
-        let track_left = left + measure_text(hdc, &label) + s(PAD) + thumb / 2;
-        let track_right = right - thumb / 2;
+        let start = left + measure_text(hdc, &label) + s(PAD);
+        let (track_left, track_right) = slider::track(start, right, DPI.get());
         let x = gearbar::pointer::speed_x(pointer.speed, track_left, track_right);
-        let track_h = s(4);
-        let track = |l: i32, r: i32| RECT { left: l, top: c - track_h / 2, right: r, bottom: c - track_h / 2 + track_h };
-        crate::fluent::fill_round(
-            hdc,
-            track(track_left - track_h / 2, track_right + track_h / 2),
-            track_h / 2,
-            on_surface(palette.divider, surface),
-        );
-        crate::fluent::fill_round(hdc, track(track_left - track_h / 2, x), track_h / 2, accent);
-        let rect = RECT {
-            left: track_left - thumb / 2,
-            top: c - thumb / 2 - s(PAIR_GAP),
-            right: track_right + thumb / 2,
-            bottom: c + thumb / 2 + s(PAIR_GAP),
-        };
-        // The WinUI thumb: a ring in the control colour around an accent dot that grows under the
-        // pointer and while dragged.
-        let active = hover == Some(rect) || SLIDER_DRAG.get().is_some();
-        let knob = RECT { left: x - thumb / 2, top: c - thumb / 2, right: x - thumb / 2 + thumb, bottom: c - thumb / 2 + thumb };
-        crate::fluent::outline_round(hdc, knob, thumb / 2, on_surface(palette.card_hover, surface), on_surface(palette.divider, surface));
-        let dot = if active { s(14) } else { s(12) };
-        let dot_rect = RECT { left: x - dot / 2, top: c - dot / 2, right: x - dot / 2 + dot, bottom: c - dot / 2 + dot };
-        crate::fluent::fill_round(hdc, dot_rect, dot / 2, accent);
+        let dragged = SLIDER_DRAG.get().is_some();
+        let bar = Slider { left: track_left, right: track_right, center: c, surface, hover, dragged, dpi: DPI.get() };
+        let rect = bar.draw(hdc, x);
         tips.push(TipHit { rect, tip: format!("{} · {}", trf("Speed {value} of 20", &[("value", &pointer.speed.to_string())]), system) });
         hits.push(OptionHit::Speed { rect, left: track_left, right: track_right });
 
@@ -2177,35 +2374,50 @@ fn fold_hit_at(point: POINT) -> Option<String> {
     row.fold.filter(|rect| point_in_rect(point, *rect)).and(row.device_key)
 }
 
-/// The "Disconnected devices" section's fold animation's id among `anim`'s.
+/// The sections' fold animations' ids among `anim`'s.
 const OFFLINE_ANIM_ID: HWND = HWND(0xF01E as *mut core::ffi::c_void);
+const LIGHTS_ANIM_ID: HWND = HWND(0xF01F as *mut core::ffi::c_void);
 
-/// Folds or unfolds "Disconnected devices" like a device's options (`toggle_options`).
+type Local<T> = &'static std::thread::LocalKey<Cell<T>>;
+
+/// Folds or unfolds "Disconnected devices".
 fn toggle_offline(window: HWND) {
-    let from = OFFLINE_ANIM.get().unwrap_or(if OFFLINE_OPEN.get() { 1.0 } else { 0.0 });
-    let open = !OFFLINE_OPEN.get();
-    crate::anim::cancel(OFFLINE_ANIM_ID);
-    OFFLINE_OPEN.set(open);
-    OFFLINE_ANIM.set(Some(from));
+    emit(Action::SetOfflineOpen(toggle_section(window, &OFFLINE_OPEN, &OFFLINE_ANIM, OFFLINE_ANIM_ID)));
+}
+
+/// Folds or unfolds "Lighting".
+fn toggle_lights(window: HWND) {
+    emit(Action::SetLightsOpen(toggle_section(window, &LIGHTS_OPEN, &LIGHTS_ANIM, LIGHTS_ANIM_ID)));
+}
+
+/// Folds or unfolds a section like a device's options (`toggle_options`); returns which.
+fn toggle_section(window: HWND, is_open_now: Local<bool>, anim: Local<Option<f32>>, id: HWND) -> bool {
+    // The rows below move, a rename field would not.
+    cancel_edit();
+    let from = anim.get().unwrap_or(if is_open_now.get() { 1.0 } else { 0.0 });
+    let open = !is_open_now.get();
+    crate::anim::cancel(id);
+    is_open_now.set(open);
+    anim.set(Some(from));
     HOVER.set(usize::MAX);
     crate::anim::run_keyed(
-        OFFLINE_ANIM_ID,
+        id,
         if open { crate::anim::OPEN_MS } else { crate::anim::CLOSE_MS },
         move |t| {
             let part = if open { from + (1.0 - from) * crate::anim::decelerate(t) } else { from * (1.0 - crate::anim::accelerate(t)) };
-            OFFLINE_ANIM.set(Some(part));
+            anim.set(Some(part));
             if is_open() {
                 fit_to_content(window);
             }
         },
         move || {
-            OFFLINE_ANIM.set(None);
+            anim.set(None);
             if is_open() {
                 fit_to_content(window);
             }
         },
     );
-    emit(Action::SetOfflineOpen(open));
+    open
 }
 
 /// The options' fold animation's id among `anim`'s (not the flyout's handle, so it never cuts
@@ -2491,6 +2703,9 @@ fn row_top_of(readings: &[DeviceStatus], audio: &HashMap<String, DeviceAudio>, k
         let group = group_of(reading);
         if previous_group != Some(group) {
             previous_group = Some(group);
+            if group == OFFLINE_GROUP {
+                y += lights_height();
+            }
             y += s(GROUP_H);
         }
         if !row_shown(reading) {
@@ -2633,6 +2848,7 @@ fn open_picker(window: HWND, key: &str) {
         SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
         let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass as *const () as usize as isize);
         EDIT_PREV.set(prev);
+        crate::fluent::make_child_solid(edit);
         PICKER.with(|p| *p.borrow_mut() = Some(IconPicker { key: key.to_owned(), query: String::new(), edit, font }));
         fit_to_content(window);
         // Lay the card out now (the paint after this one would be too late for the first frame).
@@ -2689,7 +2905,6 @@ fn place_search_edit(window: HWND) {
         let size = (current.right - current.left, current.bottom - current.top);
         if origin.x != rect.left || origin.y != rect.top || size != (rect.right - rect.left, rect.bottom - rect.top) {
             let _ = MoveWindow(edit, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, true);
-            crate::fluent::keep_opaque(window, Some(search));
         }
     }
 }
@@ -2723,13 +2938,10 @@ fn close_picker(window: HWND) -> bool {
             let _ = ShowWindow(edit, SW_HIDE);
         }
     }
-    crate::fluent::keep_opaque(window, None);
     PICKER_HITS.set(Vec::new());
     BUTTON_HOVER.set(None);
-    unsafe {
-        if !settings_is_open() && !cascade_is_open() {
-            let _ = SetCapture(window);
-        }
+    if !settings_is_open() && !cascade_is_open() {
+        rest_capture(window);
     }
     let key = picker_key();
     animate_picker(window, false, move || {
@@ -3069,11 +3281,10 @@ fn destroy_edit(_emit_cancel: bool) {
     }
     let parent = WINDOW.get();
     if !parent.is_invalid() {
-        crate::fluent::keep_opaque(parent, None);
         unsafe {
             let _ = InvalidateRect(Some(parent), None, false);
             if !settings_is_open() && !cascade_is_open() {
-                let _ = SetCapture(parent);
+                rest_capture(parent);
             }
         }
     }
@@ -3170,8 +3381,8 @@ fn begin_edit(window: HWND, key: &str, name: &str, row_top: i32) {
         SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass as *const () as usize as isize);
         EDIT_PREV.set(prev);
+        crate::fluent::make_child_solid(edit);
         EDIT.with(|e| *e.borrow_mut() = Some(EditState { key: key.to_owned(), hwnd: edit, font }));
-        crate::fluent::keep_opaque(window, Some(rect));
         let _ = SetFocus(Some(edit));
         let _ = InvalidateRect(Some(window), None, false);
     }
@@ -3228,13 +3439,6 @@ fn device_index_at(y: i32) -> Option<usize> {
     found
 }
 
-fn device_hit_at(index: usize) -> Option<RowHit> {
-    let hits = HITS.take();
-    let hit = hits.iter().filter(|h| h.device_key.is_some()).nth(index).cloned();
-    HITS.set(hits);
-    hit
-}
-
 fn dragging_row() -> bool {
     ROW_DRAG.with(|d| d.borrow().is_some())
 }
@@ -3278,9 +3482,11 @@ fn update_row_drag(window: HWND, point: POINT) -> bool {
     let grab = ROW_DRAG.with(|d| d.borrow().as_ref().map(|drag| drag.grab_offset_y).unwrap_or(s(ROW) / 2));
     let aim_y = point.y - grab + s(ROW) / 2;
     let to = device_index_at(aim_y).unwrap_or_else(|| {
-        // Past first/last row: clamp to ends so drop still works at edges.
-        let first_top = device_hit_at(0).map(|h| h.top).unwrap_or(0);
-        if aim_y < first_top { 0 } else { count - 1 }
+        // Between two sections (or lights) or past an end: after the rows above.
+        let hits = HITS.take();
+        let above = hits.iter().filter(|hit| hit.device_key.is_some() && hit.bottom <= aim_y).count();
+        HITS.set(hits);
+        above.min(count - 1)
     });
     // A device moves only inside its own section.
     let (first, last) = VIEW.with(|v| v.borrow().as_ref().map(|view| group_range(&view.readings, from))).unwrap_or((from, from));
@@ -3304,7 +3510,27 @@ fn update_row_drag(window: HWND, point: POINT) -> bool {
     true
 }
 
+/// Whose the mouse is while nothing is dragged: the flyout's, to notice clicks beside it, but not
+/// while it is pinned: those are meant for other windows then, GearBar's own among them.
+fn rest_capture(window: HWND) {
+    unsafe {
+        if !PINNED.get() {
+            let _ = SetCapture(window);
+        } else if GetCapture() == window {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+/// Draws the flyout again, if it is open.
+pub fn redraw() {
+    crate::frame::redraw(WINDOW.get());
+}
+
 fn finish_row_drag(window: HWND) -> Option<String> {
+    if PINNED.get() {
+        rest_capture(window);
+    }
     let drag = ROW_DRAG.with(|d| d.borrow_mut().take());
     INSERT_Y.set(-1);
     let drag = drag?;
@@ -3319,7 +3545,7 @@ fn finish_row_drag(window: HWND) -> Option<String> {
     unsafe {
         let _ = InvalidateRect(Some(window), None, false);
         if !settings_is_open() && !cascade_is_open() && !editing() {
-            let _ = SetCapture(window);
+            rest_capture(window);
         }
     }
     None
@@ -3380,8 +3606,9 @@ fn close_if_clicked_outside() {
         if modal_keep_open() {
             return;
         }
-        // Never dismiss mid-reorder — cursor often leaves the card while dragging.
-        if dragging_row() {
+        // Never dismiss mid-drag — the cursor often leaves the card while reordering a row or
+        // pulling a slider to its end.
+        if dragging_row() || SLIDER_DRAG.get().is_some() {
             return;
         }
         if editing() {
@@ -4405,7 +4632,16 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                     TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut track);
                 if let Some(track) = SLIDER_DRAG.get() {
-                    slide_speed(window, point.x, track, false);
+                    // The release can be lost to another window: the drag ends here then,
+                    // where the slider was last.
+                    if wparam.0 & 0x0001 != 0 {
+                        // MK_LBUTTON
+                        slide_speed(window, point.x, track, false);
+                    } else {
+                        finish_slide();
+                        rest_capture(window);
+                        let _ = InvalidateRect(Some(window), None, false);
+                    }
                     crate::tooltip::hide();
                 } else if ROW_DRAG.with(|d| d.borrow().is_some()) {
                     let _ = update_row_drag(window, point);
@@ -4454,6 +4690,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                         if let Some(OptionHit::Speed { left, right, .. }) = option {
                             // The slider follows the pointer from the press on.
                             SLIDER_DRAG.set(Some((left, right)));
+                            let _ = SetCapture(window);
                             slide_speed(window, point.x, (left, right), false);
                             LRESULT(0)
                         } else if let Some(key) = row.device_key.clone() {
@@ -4498,9 +4735,10 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                 LRESULT(0)
             }
             WM_LBUTTONUP if SLIDER_DRAG.get().is_some() => {
-                // Release: keep the speed in Windows' settings and tell other programs.
+                // Release: keep the value.
                 if let Some(track) = SLIDER_DRAG.take() {
                     slide_speed(window, client_point(lparam).x, track, true);
+                    rest_capture(window);
                 }
                 LRESULT(0)
             }
@@ -4527,6 +4765,9 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                     } else {
                         ROW_DRAG.with(|d| *d.borrow_mut() = None);
                         INSERT_Y.set(-1);
+                        if PINNED.get() {
+                            rest_capture(window);
+                        }
                         if !point_inside_ui({
                             let mut screen = point;
                             let _ = ClientToScreen(window, &mut screen);
@@ -4546,8 +4787,12 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                 } else if let Some(ChromeHit::FoldOffline) = hit_row(point).and_then(|r| r.chrome) {
                     toggle_offline(window);
                     LRESULT(0)
+                } else if let Some(ChromeHit::FoldLights) = hit_row(point).and_then(|r| r.chrome) {
+                    toggle_lights(window);
+                    LRESULT(0)
                 } else if let Some(ChromeHit::Pin) = hit_row(point).and_then(|r| r.chrome) {
                     PINNED.set(!PINNED.get());
+                    rest_capture(window);
                     let _ = InvalidateRect(Some(window), None, false);
                     LRESULT(0)
                 } else if editing() {
@@ -4596,7 +4841,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                                 } else if row.eye.is_some_and(|r| point_in_rect(point, r)) {
                                     emit(Action::ToggleVisibility(click_key));
                                     if !settings_is_open() && !cascade_is_open() {
-                                        let _ = SetCapture(window);
+                                        rest_capture(window);
                                     }
                                     LRESULT(0)
                                 } else {
@@ -4622,6 +4867,9 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                         LRESULT(0)
                     } else if let Some(key) = fold_hit_at(point) {
                         toggle_options(window, key);
+                        LRESULT(0)
+                    } else if let Some(OptionHit::LightPower(_)) = option_hit_at(point) {
+                        switch_lights(window);
                         LRESULT(0)
                     } else if let (Some(OptionHit::Disconnect(_)), Some(key)) =
                         (option_hit_at(point), hit_row(point).and_then(|row| row.device_key))
@@ -4663,7 +4911,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                             if let Some(key) = row.device_key {
                                 emit(Action::ToggleVisibility(key));
                                 if !settings_is_open() && !cascade_is_open() {
-                                    let _ = SetCapture(window);
+                                    rest_capture(window);
                                 }
                             }
                             LRESULT(0)
@@ -4685,11 +4933,11 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                                     | Action::ToggleVisibility(_)
                                     | Action::RenameDevice { .. }
                                     | Action::Reorder(_)
-                            );
+                            ) || matches!(action, Action::ToggleLighting) && crate::lighting_window::is_open();
                             emit(action);
                             if keep_open {
                                 if !settings_is_open() && !cascade_is_open() {
-                                    let _ = SetCapture(window);
+                                    rest_capture(window);
                                 }
                             } else {
                                 close();
@@ -5242,7 +5490,12 @@ fn themed_dialog(message: &str, buttons: DialogButtons) -> bool {
         let _ = InvalidateRect(Some(window), None, false);
 
         let mut message_msg = MSG::default();
-        while THEMED.with(|t| t.borrow().as_ref().is_some_and(|st| !st.done)) && GetMessageW(&mut message_msg, None, 0, 0).0 > 0 {
+        while THEMED.with(|t| t.borrow().as_ref().is_some_and(|st| !st.done)) {
+            if GetMessageW(&mut message_msg, None, 0, 0).0 <= 0 {
+                // The program ends: that is for the main loop to know too.
+                PostQuitMessage(0);
+                break;
+            }
             let _ = TranslateMessage(&message_msg);
             DispatchMessageW(&message_msg);
             if !IsWindow(Some(window)).as_bool() {
@@ -5304,7 +5557,8 @@ unsafe extern "system" fn themed_dialog_proc(window: HWND, message: u32, wparam:
                 }
                 LRESULT(0)
             }
-            WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize => {
+            // Not a key still held from the dialog before this one (bit 30: it was down already).
+            WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize && lparam.0 & (1 << 30) == 0 => {
                 finish_themed_dialog(window, true);
                 LRESULT(0)
             }
@@ -5887,6 +6141,7 @@ pub fn refresh_if_open(readings: &[DeviceStatus], hidden: &BTreeSet<String>, low
     if keep_edit_key.is_some() {
         cancel_edit();
     }
+    LIGHTS_OPEN.set(settings.lights_open);
     OFFLINE_OPEN.set(settings.offline_open);
     EXPANDED.with(|set| *set.borrow_mut() = settings.expanded.clone());
     POINTER.set(gearbar::pointer::read());
@@ -6005,8 +6260,12 @@ mod tests {
                 busy: false,
                 custom_icons: Default::default(),
                 offline_open: false,
+                lights_open: true,
                 expanded: Default::default(),
                 bt_sound_fix: true,
+                update_check: true,
+                update_install: true,
+                backup: true,
             },
         }
     }
@@ -6413,6 +6672,68 @@ mod tests {
             assert_eq!(options.len(), 2);
         });
         EXPANDED.with(|set| set.borrow_mut().clear());
+        DPI.set(96);
+    }
+
+    /// The "Lighting" section between the devices in use and "Disconnected devices": folded, half
+    /// unfolded, open, scrolled.
+    #[test]
+    fn lighting_section_renders() {
+        DPI.set(144);
+        let is_light = |hit: &RowHit| matches!(hit.options[..], [OptionHit::LightPower(_)]);
+        let view = sample_view();
+        VIEW.with(|v| *v.borrow_mut() = Some(view.clone()));
+        let without = content_height(&view.readings, &view.audio);
+        LIGHTS.with(|l| *l.borrow_mut() = lighting::sample());
+        assert_eq!(content_height(&view.readings, &view.audio), without + s(GROUP_H) + s(ROW) + s(LIGHTS_BUTTON_ROW));
+        // The whole section folds down to its header.
+        LIGHTS_OPEN.set(false);
+        assert_eq!(content_height(&view.readings, &view.audio), without + s(GROUP_H));
+        OFFLINE_OPEN.set(true);
+        let width = s(402);
+        for (name, part, light) in [("folded", 0.0, false), ("half", 0.5, false), ("open", 1.0, false), ("open-light", 1.0, true)] {
+            crate::theme::set_light(light);
+            LIGHTS_ANIM.set(Some(part));
+            LIGHTS_OPEN.set(part == 1.0);
+            let height = content_height(&view.readings, &view.audio);
+            render_to(&format!("flyout-lights-{name}"), width, height, |memory, client| {
+                let (hits, _) = render(memory, client, &view);
+                // Layout and hits agree: the command bar starts where the list ends.
+                assert_eq!(hits.last().unwrap().top, height - s(FOOTER));
+                let buttons: Vec<&RowHit> = hits.iter().filter(|h| matches!(h.action, Some(Action::ToggleLighting))).collect();
+                assert_eq!((buttons.len(), hits.iter().filter(|h| is_light(h)).count()), if part == 1.0 { (1, 1) } else { (0, 0) });
+                // The picker's row lookup agrees with the painted rows under the section.
+                for hit in hits.iter().filter(|h| h.device_key.is_some()) {
+                    assert_eq!(row_top_of(&view.readings, &view.audio, hit.device_key.as_deref().unwrap()), Some(hit.top));
+                }
+                // Hit testing as the window procedure does it.
+                HITS.set(hits.clone());
+                if let Some(row) = hits.iter().find(|h| is_light(h)) {
+                    let mid = |r: RECT| POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+                    assert!(option_hit_at(mid(row.options[0].rect())) == Some(row.options[0]));
+                    assert!(device_index_at(row.top + 1).is_none(), "not a drag target");
+                    let button = POINT { x: width / 2, y: buttons[0].top + 1 };
+                    assert!(!is_settings_row(button) && matches!(hit_row(button).unwrap().action, Some(Action::ToggleLighting)));
+                }
+            });
+        }
+        LIGHTS_ANIM.set(None);
+        LIGHTS_OPEN.set(true);
+        // Scrolled: nothing of the section reacts under the header or the command bar.
+        let height = content_height(&view.readings, &view.audio) - s(200);
+        LIST_SCROLL.set(s(120));
+        render_to("flyout-lights-scrolled", width, height, |memory, client| {
+            let (hits, _) = render(memory, client, &view);
+            for hit in hits.iter().filter(|h| is_light(h)) {
+                assert!(hit.top >= s(HEADER) && hit.bottom <= height - s(FOOTER));
+            }
+        });
+        LIST_SCROLL.set(0);
+        LIGHTS.with(|l| l.borrow_mut().clear());
+        OFFLINE_OPEN.set(false);
+        HITS.set(Vec::new());
+        VIEW.with(|v| *v.borrow_mut() = None);
+        crate::theme::set_light(false);
         DPI.set(96);
     }
 

@@ -12,9 +12,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
-    HidD_GetInputReport, HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature, HidD_SetOutputReport,
-    HidP_GetCaps, PHIDP_PREPARSED_DATA,
+    HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_VALUE_CAPS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature,
+    HidD_GetHidGuid, HidD_GetInputReport, HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature,
+    HidD_SetOutputReport, HidP_Feature, HidP_GetCaps, HidP_GetValueCaps, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
@@ -157,6 +157,29 @@ pub fn enum_hid() -> Vec<HidColl> {
         let _ = SetupDiDestroyDeviceInfoList(di);
     }
     out
+}
+
+/// The feature reports of a collection as (the usage of the group they hold, report ID); groups of
+/// another usage page than the collection's are left out.
+pub fn feature_reports(c: &HidColl) -> Vec<(u16, u8)> {
+    let mut found = Vec::new();
+    unsafe {
+        let Some(h) = open_raw(&c.path, 0, false) else { return found };
+        let mut pp = PHIDP_PREPARSED_DATA::default();
+        if HidD_GetPreparsedData(h, &mut pp) {
+            let mut count = c.n_feature_value_caps;
+            let mut caps = vec![HIDP_VALUE_CAPS::default(); count as usize];
+            if count > 0 && HidP_GetValueCaps(HidP_Feature, caps.as_mut_ptr(), &mut count, pp).is_ok() {
+                let own = caps.iter().take(count as usize).filter(|cap| cap.LinkUsagePage == c.page());
+                found.extend(own.map(|cap| (cap.LinkUsage, cap.ReportID)));
+            }
+            let _ = HidD_FreePreparsedData(pp);
+        }
+        let _ = CloseHandle(h);
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// An open HID collection. Closed on drop.
@@ -335,6 +358,17 @@ impl HidDev {
         let n = data.len().min(len);
         buf[..n].copy_from_slice(&data[..n]);
         unsafe { HidD_SetFeature(self.h, buf.as_ptr() as *const c_void, buf.len() as u32) }
+    }
+
+    /// `write`, but data longer than the collection's output reports is refused, not cut: for
+    /// settings and lighting, where a cut packet could mean something else.
+    pub fn write_strict(&self, data: &[u8], timeout_ms: u32) -> bool {
+        data.len() <= self.c.out_len() as usize && self.write_timeout(data, timeout_ms)
+    }
+
+    /// `set_feature`, but data longer than the collection's feature reports is refused, not cut.
+    pub fn set_feature_strict(&self, data: &[u8]) -> bool {
+        data.len() <= self.c.feat_len() as usize && self.set_feature(data)
     }
 
     /// Sends exactly `data.len()` bytes. A collection can publish feature reports of several

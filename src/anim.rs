@@ -269,6 +269,20 @@ fn output_under_pointer(factory: &mut Option<IDXGIFactory1>) -> Option<IDXGIOutp
     None
 }
 
+/// Brings `window`'s animation to its end now.
+pub fn finish(window: HWND) {
+    let running = RUNNING.with(|running| {
+        let mut running = running.borrow_mut();
+        running.iter().position(|animation| animation.window == window).map(|index| running.remove(index))
+    });
+    if let Some(mut animation) = running {
+        (animation.frame)(1.0);
+        if let Some(done) = animation.done.take() {
+            done();
+        }
+    }
+}
+
 /// Stop `window`'s animation where it is (its `done` does not run).
 pub fn cancel(window: HWND) {
     RUNNING.with(|running| running.borrow_mut().retain(|animation| animation.window != window));
@@ -320,11 +334,13 @@ pub fn present_layered(window: HWND, memory: windows::Win32::Graphics::Gdi::HDC,
             ULW_ALPHA,
         );
     }
+    crate::acrylic::follow(window);
 }
 
 /// Makes `window` a layered window with constant `alpha`. The DWM acrylic and rounded corners stay
 /// as they are (a layered window at 255 looks the same), so the style can stay on afterwards.
 fn set_alpha(window: HWND, alpha: u8, click_through: bool) {
+    crate::acrylic::set_opacity(window, alpha);
     unsafe {
         let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
         let mut wanted = ex | WS_EX_LAYERED.0 as isize;

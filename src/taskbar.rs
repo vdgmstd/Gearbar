@@ -1,11 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -13,6 +14,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::RegisterPowerSettingNotification;
+use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -22,15 +25,17 @@ use windows::core::BOOL;
 use windows::core::{PCWSTR, w};
 
 use gearbar::device::{self, DeviceKind, DeviceStatus, retain_missing_device};
+use gearbar::lighting::Again;
 use gearbar::{
     i18n::{tr, trf},
-    tray_probe, ui_fonts,
+    lighting, tray_probe, ui_fonts,
     util::wide,
 };
 
 const CLASS: PCWSTR = w!("GearBarController");
 const VIEW_CLASS: PCWSTR = w!("GearBarTaskbar");
 const NOTICE_CLASS: PCWSTR = w!("GearBarNotice");
+use crate::backup::{self, Backup, Problem};
 use crate::{chart, dpi, flyout, history, preferences::Preferences, strip, support, updater};
 /// A toast: a symbol (Segoe Fluent / MDL2 glyph) in its colour, a title and optional detail lines.
 #[derive(Clone)]
@@ -68,6 +73,13 @@ const NOTICE_TIMER: usize = 3;
 const DEVICE_CHANGE_TIMER: usize = 4;
 /// One-shot: a read is due sooner than the 1 s tick (plug/unplug follow-ups).
 const POLL_TIMER: usize = 5;
+/// How long the lighting worker's own traffic can take.
+const LIGHTS_QUIET: Duration = Duration::from_secs(3);
+/// How long GearBar waits on closing for the light effects it draws to end.
+const LIGHTS_END: Duration = Duration::from_millis(1500);
+const RESUME_TIMER: usize = 6;
+/// How long after the PC wakes up the lights are shown again: USB devices restart meanwhile.
+const RESUME_MS: u32 = 5000;
 /// winuser DBT_* (not always exported by the windows crate feature set we use)
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
@@ -83,6 +95,9 @@ static FLYOUT_REORDER: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static FLYOUT_ICON: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
 static FLYOUT_EXPANDED: Mutex<Option<(String, bool)>> = Mutex::new(None);
 static FLYOUT_MIC: Mutex<Option<(String, bool)>> = Mutex::new(None);
+/// Looks chosen in the flyout and whether the last of them is final. A dragged slider sends more
+/// than one before the first is handled: they add up.
+static FLYOUT_LIGHTS: Mutex<(lighting::Looks, bool)> = Mutex::new((lighting::Looks::new(), false));
 
 struct State {
     readings: Vec<DeviceStatus>,
@@ -124,6 +139,13 @@ struct State {
     next_mic_check: Instant,
     /// Bluetooth devices online at the last read: one that was not counts as just connected.
     bt_online: BTreeSet<String>,
+    lights: Vec<lighting::Light>,
+    /// The lighting worker; none with `--demo`.
+    lights_worker: Option<(mpsc::Sender<lighting::Command>, Receiver<lighting::Found>)>,
+    /// Counts the changes sent to the worker: an answer to an earlier one is out of date.
+    lights_seq: u32,
+    /// Until then the replies receivers send may be answers to the lighting worker, not a wake-up.
+    lights_quiet_until: Instant,
 }
 
 /// What the sound fix found for one Bluetooth device.
@@ -170,6 +192,19 @@ fn run_mic_fix(keys: Vec<String>) -> Vec<(String, MicFix)> {
         .collect()
 }
 
+/// Turns the microphones of these Bluetooth devices (keys) on again.
+fn allow_microphones(keys: BTreeSet<String>) {
+    if keys.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for key in keys {
+            let owner = gearbar::audio_endpoints::Owner { key, hw: None };
+            gearbar::audio_endpoints::set_allowed(&owner, gearbar::audio_endpoints::Flow::Input, true);
+        }
+    });
+}
+
 /// How often a plugged-in receiver whose device is off is asked whether the device came on.
 /// Just under the 1 s tick, so timer jitter never skips a tick. About 1 ms of CPU per check.
 const RECEIVER_CHECK: Duration = Duration::from_millis(900);
@@ -202,6 +237,21 @@ fn hold_online(observed: &mut Vec<DeviceStatus>, previous: &[DeviceStatus], plug
     }
 }
 
+/// Whether a restart would disturb nobody: no window of GearBar is open, and no game, film or
+/// presentation fills the screen.
+fn is_quiet() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME, SHQueryUserNotificationState};
+    if flyout::is_open()
+        || crate::settings_window::is_open()
+        || crate::lighting_window::is_open()
+        || chart::is_open()
+        || DRAG.with(|drag| drag.borrow().is_some())
+    {
+        return false;
+    }
+    matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_ACCEPTS_NOTIFICATIONS | QUNS_QUIET_TIME))
+}
+
 /// Wakes the controller as soon as a background read has a result.
 fn notify_read_done(controller: isize) {
     unsafe {
@@ -212,7 +262,12 @@ fn notify_read_done(controller: isize) {
 enum Job {
     Report(String),
     Update(Result<Option<updater::Release>, String>, bool),
-    Install(Result<(), String>),
+    /// With whether the user asked for it.
+    Install(Result<bool, String>, bool),
+    /// The file the user chose for a backup; None: they changed their mind.
+    BackupPath(Result<Option<PathBuf>, Problem>),
+    BackupSaved(Result<PathBuf, Problem>),
+    BackupRead(Result<Option<Box<Backup>>, Problem>),
 }
 
 struct Drag {
@@ -378,7 +433,7 @@ impl State {
         let listen = idle && Instant::now() >= self.next_wake_check;
         let mice = if listen { sleeping(true) } else { Vec::new() };
         crate::raw_wake::sync(CONTROLLER.get(), &mice);
-        let others = if listen { sleeping(false) } else { Vec::new() };
+        let others = if listen && Instant::now() >= self.lights_quiet_until { sleeping(false) } else { Vec::new() };
         crate::hid_wake::sync(&others);
         if idle && crate::hid_wake::woke() {
             self.wake_poll = true;
@@ -431,6 +486,81 @@ impl State {
         });
     }
 
+    fn start_lights(&mut self) {
+        if self.demo {
+            return;
+        }
+        let controller = CONTROLLER.get().0 as isize;
+        self.lights_worker = Some(lighting::start(self.preferences.lights.clone(), move || notify_read_done(controller)));
+        self.scan_lights(Again::No);
+    }
+
+    /// The lowest battery among the devices in use, for the light effect that shows it.
+    fn tell_battery(&self) {
+        let used = self.readings.iter().filter(|r| r.connected && !r.asleep && (0..=100).contains(&r.percent));
+        lighting::set_battery(used.min_by_key(|r| r.percent).map(|r| (r.percent as u8, r.charging)));
+    }
+
+    /// Has the light effects GearBar draws end in good order; it closes after that.
+    fn stop_lights(&mut self) {
+        if let Some((commands, results)) = self.lights_worker.take() {
+            let _ = commands.send(lighting::Command::Quit);
+            let end = Instant::now() + LIGHTS_END;
+            while results.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok() {}
+        }
+    }
+
+    /// Looks for lights and shows the chosen looks on new ones, and once more on those of `again`.
+    fn scan_lights(&mut self, again: Again) {
+        self.lights_quiet_until = Instant::now() + LIGHTS_QUIET;
+        if let Some((commands, _)) = &self.lights_worker {
+            let _ = commands.send(lighting::Command::Scan { again });
+        }
+    }
+
+    /// Shows looks chosen in the flyout, and remembers them once the slider is let go.
+    fn set_lights(&mut self, looks: lighting::Looks, settled: bool) {
+        for light in &mut self.lights {
+            if let Some(look) = looks.get(&light.key) {
+                light.look = *look;
+                light.note = lighting::Note::None;
+            }
+        }
+        self.preferences.lights.extend(looks.clone());
+        if self.demo {
+            return;
+        }
+        if settled {
+            self.preferences.save();
+        }
+        self.lights_seq = self.lights_seq.wrapping_add(1);
+        self.lights_quiet_until = Instant::now() + LIGHTS_QUIET;
+        if let Some((commands, _)) = &self.lights_worker {
+            let _ = commands.send(lighting::Command::Show { seq: self.lights_seq, looks, settled });
+        }
+    }
+
+    /// Takes what the lighting worker found; true when there was something. The flyout compares it
+    /// with its own copy, which can be ahead of this one.
+    fn check_lights(&mut self) -> bool {
+        let Some((_, results)) = &self.lights_worker else { return false };
+        let Some(found) = results.try_iter().last().filter(|found| found.seq == self.lights_seq) else { return false };
+        self.lights = found.lights;
+        // A scene the user ended in Windows' settings does not come back at the next start either.
+        let ended = |light: &&lighting::Light| {
+            let is_scene = |look: &lighting::Look| look.on && look.effect.is_drawn();
+            self.preferences.lights.get(&light.key).is_some_and(is_scene)
+                && !is_scene(&light.look)
+                && light.look.effect != lighting::Effect::Device
+        };
+        let ended: lighting::Looks = self.lights.iter().filter(ended).map(|light| (light.key.clone(), light.look)).collect();
+        if !ended.is_empty() {
+            self.preferences.lights.extend(ended);
+            self.preferences.save();
+        }
+        true
+    }
+
     /// "Fix Bluetooth sound quality": after each read, Bluetooth devices that came online (or were
     /// online at start) are queued for `check_mic_fix`, unless the user allowed their microphone.
     fn queue_mic_fix(&mut self) {
@@ -467,17 +597,67 @@ impl State {
             self.next_mic_check = Instant::now();
         } else {
             self.mic_fix_pending.clear();
-            let blocked: Vec<String> = std::mem::take(&mut self.preferences.mic_blocked).into_iter().collect();
+            let blocked = std::mem::take(&mut self.preferences.mic_blocked);
             self.preferences.save();
-            if !blocked.is_empty() {
-                std::thread::spawn(move || {
-                    for key in blocked {
-                        let owner = gearbar::audio_endpoints::Owner { key, hw: None };
-                        gearbar::audio_endpoints::set_allowed(&owner, gearbar::audio_endpoints::Flow::Input, true);
-                    }
-                });
-            }
+            allow_microphones(blocked);
         }
+    }
+
+    /// Puts a backup in the place of the current state, on disk and in the running program. After an
+    /// error everything is as before.
+    fn restore(&mut self, backup: &Backup) -> Result<(), String> {
+        let mut preferences = self.preferences.restored(&backup.preferences).ok_or_else(|| Problem::Damaged.text())?;
+        let before = backup::Settings::now(self.preferences.to_json());
+        let folder = backup::folder().map_err(|problem| problem.text())?;
+        let copy = backup::save_automatic(&folder, &before).map_err(|problem| {
+            trf("The current settings could not be saved first, so nothing was changed: {error}", &[("error", &problem.text())])
+        })?;
+        // Microphones turned off here are still to be allowed again one day.
+        preferences.mic_blocked.append(&mut self.preferences.mic_blocked.clone());
+        preferences.show_somewhere(&current_displays());
+
+        let files = backup.write_files(&folder).map_err(|problem| problem.text())?;
+        let ignored = backup.ignored.as_ref().filter(|list| **list != before.ignored);
+        if !ignored.is_none_or(|list| device::set_ignore_list(list)) || !preferences.save() {
+            if ignored.is_some() {
+                device::set_ignore_list(&before.ignored);
+            }
+            files.roll_back();
+            return Err(tr("Windows did not save the settings."));
+        }
+        backup::remove_old(&folder, &copy);
+        self.preferences = preferences;
+        self.take_over(backup);
+        Ok(())
+    }
+
+    /// The rest of a restore: what the program holds in memory, and the devices themselves.
+    fn take_over(&mut self, backup: &Backup) {
+        let allowed: BTreeSet<String> = self.preferences.mic_blocked.intersection(&self.preferences.mic_allowed).cloned().collect();
+        self.preferences.mic_blocked.retain(|key| !allowed.contains(key));
+        if !allowed.is_empty() {
+            self.preferences.save();
+            allow_microphones(allowed);
+        }
+        self.on_sound_fix_changed();
+        // Only the lights the backup knows: the others stay as they are.
+        let mentioned = |key: &String| backup.preferences["lights"].get(key).is_some();
+        let looks: lighting::Looks =
+            self.preferences.lights.iter().filter(|(key, _)| mentioned(key)).map(|(k, l)| (k.clone(), *l)).collect();
+        if !looks.is_empty() {
+            self.set_lights(looks, true);
+        }
+        if let Some(rows) = &backup.remembered {
+            let (devices, last_online) = crate::remembered::decode(rows);
+            let here = |device: &DeviceStatus| device.connected && (!device.asleep || device.hw.is_some_and(device::hid_plugged));
+            self.readings = crate::remembered::restored(&self.readings, devices, here);
+            self.last_online = last_online;
+            self.misses.clear();
+            crate::remembered::save(&self.readings, &self.last_online);
+        }
+        // Read everything anew: other devices may be ignored or set up by hand now.
+        device::invalidate_hid_cache();
+        self.poll();
     }
 
     /// Runs the sound fix for queued devices (once a second, only in the 20 s after a Bluetooth
@@ -551,6 +731,9 @@ impl State {
             return;
         }
         device::invalidate_hid_cache();
+        if let Some((commands, _)) = &self.lights_worker {
+            let _ = commands.send(lighting::Command::Changed);
+        }
         self.presence_urgent = true;
         self.device_change_followups = FOLLOW_UPS.len() as u8;
         self.hold_until = Some(Instant::now() + HOLD);
@@ -608,6 +791,8 @@ impl State {
                     (!reading.connected || reading.asleep, kind, reading.name.to_lowercase())
                 });
                 let asleep_before: BTreeSet<String> = self.readings.iter().filter(|r| r.asleep).map(|r| r.key.clone()).collect();
+                let online_before: BTreeSet<String> =
+                    self.readings.iter().filter(|r| r.connected && !r.asleep).map(|r| r.key.clone()).collect();
                 self.readings = observed;
                 // Devices online now move to the front (in strip order); when they go off one by
                 // one, the front ends up holding the last ones that were still online.
@@ -621,6 +806,16 @@ impl State {
                 if self.wake_poll && self.readings.iter().any(|r| asleep_before.contains(&r.key) && !r.asleep && r.connected) {
                     self.false_wakes = 0;
                     self.wake_poll = false;
+                }
+                // Cables and receivers settle in steps, and a mouse switched on again has lost its look.
+                let came_on: Vec<(u16, u16)> = self
+                    .readings
+                    .iter()
+                    .filter(|r| r.connected && !r.asleep && !online_before.contains(&r.key))
+                    .filter_map(|r| r.hw)
+                    .collect();
+                if !came_on.is_empty() || self.presence_urgent {
+                    self.scan_lights(Again::Only(came_on));
                 }
                 self.after_read_wake();
                 self.queue_mic_fix();
@@ -670,11 +865,28 @@ impl State {
     }
 
     fn check_updates(&mut self, manual: bool) {
-        if !updater::ENABLED || self.demo || self.job.is_some() {
+        if self.demo || self.job.is_some() {
             return;
         }
         self.next_update = Instant::now() + Duration::from_secs(6 * 60 * 60);
         self.do_job(move || Job::Update(updater::check(), manual));
+    }
+
+    /// Whether the release found is to be installed without asking.
+    fn wants_update(&self) -> bool {
+        let preferences = &self.preferences;
+        let install = preferences.update_check && preferences.update_install && !self.demo && self.job.is_none();
+        install && self.update.as_ref().is_some_and(|release| release.version != preferences.update_tried)
+    }
+
+    fn install_update(&mut self, manual: bool) {
+        let Some(release) = self.update.take() else { return };
+        if !manual {
+            self.preferences.update_tried = release.version.clone();
+            self.preferences.save();
+        }
+        let preferences = self.preferences.to_json();
+        self.do_job(move || Job::Install(updater::install(&release, || backup::before_update(preferences)), manual));
     }
 
     fn finished_job(&mut self) -> Option<Job> {
@@ -726,8 +938,20 @@ impl State {
 
 pub fn run(demo: bool, exit: bool, updated: bool) {
     unsafe {
-        let Ok(mutex) = CreateMutexW(None, true, w!("Local\\GearBarMonitor")) else { return };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let Ok(mut mutex) = CreateMutexW(None, true, w!("Local\\GearBarMonitor")) else { return };
+        let mut taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        // After an update the old program may need a moment to end.
+        for _ in 0..100 {
+            if !taken || !updated {
+                break;
+            }
+            let _ = CloseHandle(mutex);
+            std::thread::sleep(Duration::from_millis(100));
+            let Ok(again) = CreateMutexW(None, true, w!("Local\\GearBarMonitor")) else { return };
+            mutex = again;
+            taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        }
+        if taken {
             if let Ok(window) = FindWindowW(CLASS, None) {
                 let _ = PostMessageW(Some(window), if exit { WM_CLOSE } else { WM_OPEN_MENU }, WPARAM(0), LPARAM(0));
             }
@@ -810,6 +1034,10 @@ unsafe fn run_window(demo: bool, updated: bool) {
                 mic_fix_job: None,
                 next_mic_check: Instant::now(),
                 bt_online: BTreeSet::new(),
+                lights: if demo { lighting::sample() } else { Vec::new() },
+                lights_worker: None,
+                lights_seq: 0,
+                lights_quiet_until: Instant::now(),
             })
         });
         STATE.with(|state| {
@@ -841,9 +1069,22 @@ unsafe fn run_window(demo: bool, updated: bool) {
         crate::app_icon::apply_to_window(window);
         CONTROLLER.set(window);
         crate::app_icon::apply_to_window(window);
+        // The battery saver, for `follow_transparency`: a WM_POWERBROADCAST when it is switched.
+        let _ = RegisterPowerSettingNotification(HANDLE(window.0), &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
         sync_tray_icon(window);
+        STATE.with(|state| {
+            if let Some(state) = state.borrow_mut().as_mut() {
+                state.start_lights();
+            }
+        });
         SetTimer(Some(window), 1, 1000, None);
         SendMessageW(window, WM_TIMER, Some(WPARAM(1)), None);
+        if !demo {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(60));
+                updater::clean_up();
+            });
+        }
         if updated {
             show_notice(
                 window,
@@ -863,7 +1104,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     unsafe {
         match message {
             WM_INPUT => {
-                if crate::raw_wake::on_input(window, lparam) {
+                if !crate::key_input::on_input(lparam) && crate::raw_wake::on_input(window, lparam) {
                     // The sleeping mouse moved: read now instead of at the next poll.
                     STATE.with(|state| {
                         if let Some(state) = state.borrow_mut().as_mut() {
@@ -903,6 +1144,22 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 });
                 LRESULT(0)
             }
+            WM_POWERBROADCAST => {
+                if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                    let _ = SetTimer(Some(window), RESUME_TIMER, RESUME_MS, None);
+                }
+                follow_transparency(window);
+                LRESULT(1)
+            }
+            WM_TIMER if wparam.0 == RESUME_TIMER => {
+                let _ = KillTimer(Some(window), RESUME_TIMER);
+                STATE.with(|state| {
+                    if let Some(state) = state.borrow_mut().as_mut() {
+                        state.scan_lights(Again::All);
+                    }
+                });
+                LRESULT(0)
+            }
             WM_DEVICECHANGE => {
                 let event = wparam.0;
                 if matches!(event, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED) {
@@ -916,29 +1173,38 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 if message == WM_TIMER && wparam.0 == POLL_TIMER {
                     let _ = KillTimer(Some(window), POLL_TIMER);
                 }
-                let (readings, all, changed, job, warning, due) = STATE.with(|state| {
+                let was_busy = STATE.with(|state| state.borrow().as_ref().unwrap().job.is_some());
+                let (readings, all, changed, lights, job, warning, due) = STATE.with(|state| {
                     let mut state = state.borrow_mut();
                     let state = state.as_mut().unwrap();
                     let changed = state.receive();
+                    state.tell_battery();
                     if Instant::now() >= state.next {
                         state.poll();
                     }
                     state.check_wake();
                     state.check_receivers();
                     let mic_changed = state.check_mic_fix();
-                    if Instant::now() >= state.next_update {
+                    let lights = state.check_lights().then(|| state.lights.clone());
+                    if state.preferences.update_check && Instant::now() >= state.next_update {
                         state.check_updates(false);
+                    }
+                    if state.wants_update() && is_quiet() {
+                        state.install_update(false);
                     }
                     let warning = if changed { state.low_battery_notice() } else { None };
                     let due = (state.pending.is_none() && !state.demo)
                         .then(|| state.next.saturating_duration_since(Instant::now()))
                         .filter(|wait| *wait < Duration::from_secs(1));
-                    (state.visible(), state.flyout_devices(), changed || mic_changed, state.finished_job(), warning, due)
+                    (state.visible(), state.flyout_devices(), changed || mic_changed, lights, state.finished_job(), warning, due)
                 });
                 if let Some(wait) = due {
                     let _ = SetTimer(Some(CONTROLLER.get()), POLL_TIMER, (wait.as_millis() as u32).max(10), None);
                 }
                 sync_taskbars(&readings, changed);
+                if let Some(lights) = lights {
+                    show_lights(&lights);
+                }
                 if changed {
                     refresh_flyout();
                     // Keep open Battery history chips/series in sync with strip charging.
@@ -949,6 +1215,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 }
                 if let Some(job) = job {
                     complete_job(window, job);
+                }
+                // The settings window greys its buttons while a job runs.
+                if STATE.with(|state| state.borrow().as_ref().unwrap().job.is_some()) != was_busy {
+                    crate::settings_window::refresh_if_open(flyout_settings_state());
                 }
                 LRESULT(0)
             }
@@ -983,6 +1253,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 // Taskbar light/dark follows SystemUsesLightTheme; ImmersiveColorSet fires on flip.
                 RESAMPLE_UNTIL.set(Some(Instant::now() + Duration::from_secs(3)));
                 repaint_taskbars();
+                follow_transparency(window);
                 LRESULT(0)
             }
             WM_LBUTTONDOWN if window != CONTROLLER.get() => {
@@ -1031,6 +1302,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_NCHITTEST if window != CONTROLLER.get() => LRESULT(HTCLIENT as isize),
             WM_MOUSEACTIVATE if window != CONTROLLER.get() => LRESULT(MA_NOACTIVATE as isize),
+            // The session ends, and with it GearBar: there is no WM_DESTROY.
+            WM_ENDSESSION if window == CONTROLLER.get() && wparam.0 != 0 => {
+                stop_lights();
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 if crate::hover_card::shown_for(window) {
                     crate::hover_card::hide();
@@ -1038,6 +1314,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 if CONTROLLER.get() == window {
                     remove_tray_icon(window);
                     close_notice(window);
+                    stop_lights();
                     for view in VIEWS.with(|views| std::mem::take(&mut *views.borrow_mut())) {
                         view.destroy();
                     }
@@ -1490,9 +1767,46 @@ fn flyout_settings_state() -> flyout::SettingsState {
             custom_icons: state.preferences.icons.keys().cloned().collect(),
             expanded: state.preferences.expanded.clone(),
             offline_open: state.preferences.offline_open,
+            lights_open: state.preferences.lights_open,
             bt_sound_fix: state.preferences.bt_sound_fix,
+            update_check: state.preferences.update_check,
+            update_install: state.preferences.update_install,
+            backup: !state.demo,
         }
     })
+}
+
+/// "Transparency effects" or the battery saver may have been switched: open windows follow.
+fn follow_transparency(window: HWND) {
+    if window != CONTROLLER.get() {
+        return;
+    }
+    let translucent = crate::acrylic::wanted();
+    crate::acrylic::forget_settings();
+    if translucent != crate::acrylic::wanted() {
+        flyout::on_theme_changed();
+        chart::repaint_if_open();
+        refresh_flyout();
+    }
+}
+
+/// Has the light effects GearBar draws end in good order (see `State::stop_lights`).
+fn stop_lights() {
+    STATE.with(|state| {
+        if let Ok(mut state) = state.try_borrow_mut()
+            && let Some(state) = state.as_mut()
+        {
+            state.stop_lights();
+        }
+    });
+}
+
+/// Hands the lights to the windows that show them, and listens to the keyboard while one shows the
+/// presses.
+fn show_lights(lights: &[lighting::Light]) {
+    crate::key_input::sync(CONTROLLER.get(), lights);
+    flyout::set_lights(lights);
+    crate::lighting_window::set_lights(lights);
 }
 
 fn refresh_flyout() {
@@ -1503,6 +1817,7 @@ fn refresh_flyout() {
     });
     flyout::refresh_if_open(&readings, &hidden, low, flyout_settings_state());
     crate::settings_window::refresh_if_open(flyout_settings_state());
+    crate::lighting_window::refresh_if_open();
 }
 
 fn open_flyout_at(anchor: POINT) {
@@ -1515,6 +1830,14 @@ fn open_flyout_at_with_side(anchor: POINT, cascade_open_right: Option<bool>) {
         let state = state.as_ref().unwrap();
         (state.flyout_devices(), state.preferences.hidden.clone(), state.preferences.low_battery)
     });
+    // Shown as last known; a look around for lights runs meanwhile.
+    let lights = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let state = state.as_mut().unwrap();
+        state.scan_lights(Again::No);
+        state.lights.clone()
+    });
+    show_lights(&lights);
     let mut settings = flyout_settings_state();
     if let Some(open_right) = cascade_open_right {
         settings.cascade_open_right = open_right;
@@ -1584,7 +1907,9 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
         flyout::Action::SetLowBattery(value) => (19, value as isize),
         flyout::Action::SetKeepLast(value) => (21, value as isize),
         flyout::Action::OpenSettings => (20, 0),
+        flyout::Action::ToggleLighting => (34, 0),
         flyout::Action::SetOfflineOpen(open) => (23, open as isize),
+        flyout::Action::SetLightsOpen(open) => (33, open as isize),
         flyout::Action::SetExpanded { key, open } => {
             if let Ok(mut slot) = FLYOUT_EXPANDED.lock() {
                 *slot = Some((key, open));
@@ -1598,6 +1923,18 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
             }
             (26, 0)
         }
+        flyout::Action::SetLights { looks, settled } => {
+            if let Ok(mut slot) = FLYOUT_LIGHTS.lock() {
+                slot.0.extend(looks);
+                slot.1 |= settled;
+            }
+            (27, 0)
+        }
+        flyout::Action::ToggleUpdateCheck => (28, 0),
+        flyout::Action::ToggleUpdateInstall => (29, 0),
+        flyout::Action::SaveBackup => (30, 0),
+        flyout::Action::RestoreBackup => (31, 0),
+        flyout::Action::OpenBackups => (32, 0),
     }
 }
 
@@ -1611,7 +1948,23 @@ pub fn send_action(action: flyout::Action) {
 
 fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
     match code {
-        1 => STATE.with(|state| state.borrow_mut().as_mut().unwrap().poll()),
+        1 => STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let state = state.as_mut().unwrap();
+            state.scan_lights(Again::No);
+            state.poll();
+        }),
+        27 => {
+            let (looks, settled) = FLYOUT_LIGHTS.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
+            if !looks.is_empty() {
+                show_lights(&STATE.with(|state| {
+                    let mut state = state.borrow_mut();
+                    let state = state.as_mut().unwrap();
+                    state.set_lights(looks, settled);
+                    state.lights.clone()
+                }));
+            }
+        }
         2 => {
             if let Some(message) = flyout::run_setup_wizard(window) {
                 notice(window, &message);
@@ -1724,6 +2077,21 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
             flyout::close();
             crate::settings_window::open(flyout_settings_state());
         }
+        34 => {
+            if crate::lighting_window::is_open() {
+                crate::lighting_window::close();
+                refresh_flyout();
+            } else {
+                flyout::close();
+                let lights = STATE.with(|state| {
+                    let mut state = state.borrow_mut();
+                    let state = state.as_mut().unwrap();
+                    state.scan_lights(Again::No);
+                    state.lights.clone()
+                });
+                crate::lighting_window::open(&lights);
+            }
+        }
         16 => {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
@@ -1823,15 +2191,30 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                 chart::refresh_names(&all);
             }
         }
-        23 => {
+        23 | 33 => {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let state = state.as_mut().unwrap();
-                state.preferences.offline_open = extra != 0;
+                let preferences = &mut state.preferences;
+                let open = if code == 23 { &mut preferences.offline_open } else { &mut preferences.lights_open };
+                *open = extra != 0;
                 if !state.demo {
                     state.preferences.save();
                 }
             });
+        }
+        28 | 29 => {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let state = state.as_mut().unwrap();
+                let preferences = &mut state.preferences;
+                let on = if code == 28 { &mut preferences.update_check } else { &mut preferences.update_install };
+                *on = !*on;
+                if !state.demo {
+                    state.preferences.save();
+                }
+            });
+            refresh_flyout();
         }
         25 => {
             STATE.with(|state| {
@@ -1932,6 +2315,8 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                 let readings = state.readings.clone();
                 state.do_job(move || Job::Report(support::device_report(readings)));
             });
+            // Its buttons rest while a job runs.
+            crate::settings_window::refresh_if_open(flyout_settings_state());
         }
         12 => {
             let can_install = STATE.with(|state| {
@@ -1943,6 +2328,29 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                 start_update();
             } else {
                 STATE.with(|state| state.borrow_mut().as_mut().unwrap().check_updates(true));
+                crate::settings_window::refresh_if_open(flyout_settings_state());
+            }
+        }
+        30 | 31 => {
+            let Some(owner) = crate::settings_window::window().map(|window| window.0 as isize) else { return };
+            // The dialog has a thread of its own, so the program goes on under it.
+            STATE.with(|state| {
+                state.borrow_mut().as_mut().unwrap().do_job(move || {
+                    if code == 30 {
+                        return Job::BackupPath(backup::ask_path(owner, Some(&backup::suggested_name())));
+                    }
+                    let chosen = backup::ask_path(owner, None);
+                    Job::BackupRead(chosen.and_then(|path| path.map(|path| backup::read_file(&path).map(Box::new)).transpose()))
+                });
+            });
+            crate::settings_window::refresh_if_open(flyout_settings_state());
+        }
+        32 => {
+            if STATE.with(|state| state.borrow().as_ref().unwrap().demo) {
+                return;
+            }
+            if let Err(problem) = backup::open_folder(crate::settings_window::window().unwrap_or(window)) {
+                show_notice(window, Notice::warning(problem.text()), 8000);
             }
         }
         13 => unsafe {
@@ -2439,7 +2847,7 @@ fn complete_job(window: HWND, job: Job) {
                 } else {
                     notice(window, &tr("No newer release is available."));
                 }
-            } else if let Some(version) = new_version {
+            } else if let Some(version) = new_version.filter(|_| !STATE.with(|state| state.borrow().as_ref().unwrap().wants_update())) {
                 show_notice(
                     window,
                     Notice::with(gearbar::icons::Icon::Download, tr("Update available"), format!("GearBar {version}")),
@@ -2447,8 +2855,105 @@ fn complete_job(window: HWND, job: Job) {
                 );
             }
         }
-        Job::Update(Err(error), true) | Job::Install(Err(error)) => show_notice(window, Notice::warning(error), 8000),
+        Job::Update(Err(error), true) => {
+            let text = trf(
+                "Could not check for updates:\n{error}\n\nNew versions are also on GitHub:\n{url}",
+                &[("error", &error), ("url", updater::PAGE)],
+            );
+            show_notice(window, Notice::warning(text), 8000);
+        }
+        // The successor of a program without an installer waits for this one to end.
+        Job::Install(Ok(true), _) => unsafe {
+            let _ = DestroyWindow(window);
+        },
+        Job::BackupPath(Ok(Some(path))) => STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let state = state.as_mut().unwrap();
+            let preferences = state.preferences.to_json();
+            state.do_job(move || Job::BackupSaved(backup::save(&path, &backup::Settings::now(preferences)).map(|()| path)));
+        }),
+        Job::BackupSaved(Ok(path)) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            show_notice(window, Notice::with(gearbar::icons::Icon::Check, tr("Copy saved"), name), 6000);
+        }
+        Job::BackupPath(Err(problem)) | Job::BackupSaved(Err(problem)) => {
+            show_notice(window, Notice::warning(trf("Could not save the copy:\n{error}", &[("error", &problem.text())])), 8000);
+        }
+        Job::BackupRead(Ok(Some(backup))) => restore_backup(window, &backup),
+        Job::BackupRead(Err(problem)) => restore_failed(window, &problem.text()),
+        Job::Install(Err(error), manual) => {
+            // Nothing was installed: the next check may try again.
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let state = state.as_mut().unwrap();
+                state.preferences.update_tried.clear();
+                state.preferences.save();
+            });
+            if manual {
+                show_notice(window, Notice::warning(trf("Could not install the update:\n{error}", &[("error", &error)])), 8000);
+            }
+        }
         _ => {}
+    }
+}
+
+/// Not while STATE is borrowed: Windows tells every window about the change at once, this program's
+/// too (WM_SETTINGCHANGE).
+fn restore_pointer(wanted: gearbar::pointer::PointerState) {
+    let now = gearbar::pointer::read();
+    if wanted.speed != now.speed {
+        gearbar::pointer::set_speed(wanted.speed, true);
+    }
+    if wanted.precision != now.precision {
+        gearbar::pointer::set_precision(wanted.precision);
+    }
+}
+
+fn restore_failed(window: HWND, error: &str) {
+    show_notice(window, Notice::warning(trf("Could not restore the copy:\n{error}", &[("error", error)])), 8000);
+}
+
+/// Asks, then restores a backup; the running program takes everything over.
+fn restore_backup(window: HWND, backup: &Backup) {
+    let question = trf(
+        "Restore the copy from {date}?\n\nDevices in it: {count}. It replaces your current settings; a copy of them is saved first.",
+        &[("date", &backup.date()), ("count", &backup.device_count().to_string())],
+    );
+    // STATE is free while the dialog runs its own message loop.
+    if !crate::settings_window::under_dialog(|| flyout::show_confirm_dialog(&question)) {
+        return;
+    }
+    if let Err(error) = STATE.with(|state| state.borrow_mut().as_mut().unwrap().restore(backup)) {
+        restore_failed(window, &error);
+        return;
+    }
+    let (strip, all, lights, startup) = STATE.with(|state| {
+        let state = state.borrow();
+        let state = state.as_ref().unwrap();
+        let preferences = &state.preferences;
+        crate::theme::set_light(preferences.light);
+        crate::theme::set_low_battery(preferences.low_battery);
+        strip::set_style(preferences.strip_style);
+        crate::i18n::set_language(&preferences.language);
+        (state.visible(), state.flyout_devices(), state.lights.clone(), preferences.apply_startup())
+    });
+    unsafe {
+        sync_taskbars(&strip, true);
+        sync_tray_icon(window);
+    }
+    if let Some(pointer) = backup.pointer {
+        restore_pointer(pointer);
+    }
+    flyout::on_theme_changed();
+    show_lights(&lights);
+    refresh_flyout();
+    // Its history is read when it paints.
+    chart::refresh_names(&all);
+    chart::repaint_if_open();
+    if startup {
+        show_notice(window, Notice::with(gearbar::icons::Icon::Check, tr("Copy restored"), backup.date()), 6000);
+    } else {
+        show_notice(window, Notice::warning(tr("Could not change Windows startup.")), 6000);
     }
 }
 
@@ -2456,12 +2961,11 @@ fn start_update() {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         let state = state.as_mut().unwrap();
-        if state.job.is_none()
-            && let Some(release) = state.update.take()
-        {
-            state.do_job(move || Job::Install(updater::install(&release)));
+        if state.job.is_none() && state.update.is_some() {
+            state.install_update(true);
         }
     });
+    crate::settings_window::refresh_if_open(flyout_settings_state());
 }
 
 fn current_displays() -> BTreeSet<String> {

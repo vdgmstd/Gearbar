@@ -98,6 +98,8 @@ pub fn repaint_if_open() {
     if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return;
     }
+    // The theme may be another one now.
+    crate::fluent::prepare_popup(hwnd);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }

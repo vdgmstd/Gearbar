@@ -1,6 +1,6 @@
 [package]
 name = "gearbar"
-version = "1.4.7"
+version = "1.7.4"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -23,6 +23,13 @@ path = "src/main.rs"
 
 [dependencies.windows-future]
 version = "0.3.2"
+
+# For the `implement` macro (src/acrylic.rs).
+[dependencies.windows-core]
+version = "0.62.2"
+
+[dependencies.windows-numerics]
+version = "0.3"
 
 [dependencies.serde_json]
 version = "1.0"
@@ -54,6 +61,7 @@ features = [
   "Win32_System_WinRT",
   "Win32_System_SystemInformation",
   "Win32_System_Power",
+  "Win32_System_SystemServices",
   "Win32_System_Ole",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
@@ -62,6 +70,7 @@ features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Accessibility",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_Controls",
   "Win32_UI_Controls_Dialogs",
@@ -84,6 +93,15 @@ features = [
   "Devices_Power",
   "System_Power",
   "Foundation_Collections",
+  "Foundation_Numerics",
+  "Graphics_Effects",
+  "System",
+  "UI",
+  "UI_Composition",
+  "UI_Composition_Desktop",
+  "Win32_Graphics_Direct2D",
+  "Win32_System_WinRT_Composition",
+  "Win32_System_WinRT_Graphics_Direct2D",
 ]
 
 [lints.rust]

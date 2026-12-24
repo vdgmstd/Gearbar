@@ -1,27 +1,38 @@
+//! Updates from the releases of the repository below: the newest release's file for this copy (the
+//! installer, or the bare program where GearBar runs without one), checked against the SHA-256 list
+//! of the same release. Nothing but the request itself is sent.
 use std::ffi::c_void;
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::core::{HSTRING, PCWSTR};
 
-/// Updates stay switched off until the release pipeline on the repository below has shipped a
-/// verified installer: no automatic or manual check and no update buttons.
-pub const ENABLED: bool = false;
-
 const REPO: &str = "vdgmstd/Gearbar";
+/// Where a person finds the releases.
+pub const PAGE: &str = "https://github.com/vdgmstd/Gearbar/releases/latest";
 const INSTALLER: &str = "GearBar-Setup.exe";
+const PROGRAM: &str = "GearBar.exe";
 const MANIFEST: &str = "SHA256.txt";
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
 pub struct Release {
     pub version: String,
-    installer: String,
+    /// `INSTALLER` or `PROGRAM`.
+    file: &'static str,
+    download: String,
     manifest: String,
 }
 
-fn version(value: &str) -> Option<[u32; 3]> {
+/// What this copy is updated with: the installer where it was used (its uninstaller lies next to
+/// the program), else the program itself, wherever it is kept.
+fn file_for(exe: &Path) -> &'static str {
+    if exe.with_file_name("unins000.exe").exists() { INSTALLER } else { PROGRAM }
+}
+
+pub fn version(value: &str) -> Option<[u32; 3]> {
     let pieces: Vec<_> = value.trim_start_matches(['v', 'V']).split('.').collect();
     if !(2..=3).contains(&pieces.len()) || pieces.iter().any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
         return None;
@@ -33,12 +44,12 @@ fn version(value: &str) -> Option<[u32; 3]> {
     Some(result)
 }
 
-fn parse_release(release: &Value) -> Option<Release> {
+fn parse_release(release: &Value, current: &str, file: &'static str) -> Option<Release> {
     if release["draft"].as_bool() != Some(false) || release["prerelease"].as_bool() != Some(false) {
         return None;
     }
     let tag = release["tag_name"].as_str()?;
-    if version(tag)? <= version(env!("CARGO_PKG_VERSION"))? {
+    if version(tag)? <= version(current)? {
         return None;
     }
     let assets = release["assets"].as_array()?;
@@ -49,13 +60,14 @@ fn parse_release(release: &Value) -> Option<Release> {
             .any(|asset| asset["name"].as_str() == Some(name) && asset["browser_download_url"].as_str() == Some(&expected))
             .then_some(expected)
     };
-    Some(Release { version: tag.to_owned(), installer: url(INSTALLER)?, manifest: url(MANIFEST)? })
+    Some(Release { version: tag.to_owned(), file, download: url(file)?, manifest: url(MANIFEST)? })
 }
 
 pub fn check() -> Result<Option<Release>, String> {
     let answer = http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
     let release = serde_json::from_slice(&answer).map_err(|error| error.to_string())?;
-    Ok(parse_release(&release))
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    Ok(parse_release(&release, env!("CARGO_PKG_VERSION"), file_for(&exe)))
 }
 
 fn is_sha256(token: &str) -> bool {
@@ -64,7 +76,7 @@ fn is_sha256(token: &str) -> bool {
 
 /// Accept classic `sha256sum` lines (`<hash>  <file>`) and the reversed
 /// `filename  <hash>` layout some PowerShell release notes used.
-fn checksum(manifest: &str) -> Option<String> {
+fn checksum(manifest: &str, file: &str) -> Option<String> {
     let mut matches = manifest.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
         let first = fields.next()?;
@@ -72,9 +84,9 @@ fn checksum(manifest: &str) -> Option<String> {
         if fields.next().is_some() {
             return None;
         }
-        let hash = if is_sha256(first) && second.trim_start_matches('*') == INSTALLER {
+        let hash = if is_sha256(first) && second.trim_start_matches('*') == file {
             first
-        } else if first.trim_start_matches('*') == INSTALLER && is_sha256(second) {
+        } else if first.trim_start_matches('*') == file && is_sha256(second) {
             second
         } else {
             return None;
@@ -91,25 +103,84 @@ fn hash(bytes: &[u8]) -> Result<String, String> {
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-pub fn install(release: &Release) -> Result<(), String> {
+/// Downloads the release's file and checks it against the release's list.
+fn download(release: &Release) -> Result<(Vec<u8>, String), String> {
     let manifest = http_get(&release.manifest)?;
-    let expected = checksum(std::str::from_utf8(&manifest).map_err(|error| error.to_string())?)
-        .ok_or("A unique SHA-256 checksum for the installer is required.")?;
-    let bytes = http_get(&release.installer)?;
+    let expected = checksum(std::str::from_utf8(&manifest).map_err(|error| error.to_string())?, release.file)
+        .ok_or("The release has no single SHA-256 checksum for the download.")?;
+    let bytes = http_get(&release.download)?;
     if hash(&bytes)? != expected {
-        return Err("The installer checksum does not match.".into());
+        return Err("The checksum of the download does not match.".into());
     }
+    Ok((bytes, expected))
+}
+
+/// Installs the release. True: this process has to end now, its successor waits for that; the
+/// installer ends it by itself. `before` runs once the download is there and good.
+pub fn install(release: &Release, before: impl FnOnce()) -> Result<bool, String> {
+    let (bytes, expected) = download(release)?;
+    before();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if release.file == PROGRAM {
+        replace(&exe, &bytes, &expected)?;
+        if let Err(error) = std::process::Command::new(&exe).arg("--updated").spawn() {
+            restore(&exe);
+            return Err(error.to_string());
+        }
+        return Ok(true);
+    }
+    run_installer(&exe, &bytes, &expected)?;
+    Ok(false)
+}
+
+fn beside(exe: &Path, extra: &str) -> PathBuf {
+    let mut name = exe.file_name().unwrap_or_default().to_owned();
+    name.push(extra);
+    exe.with_file_name(name)
+}
+
+/// Puts the new program in the place of the running one: Windows lets a running program be renamed,
+/// not overwritten. The old one stays next to it until the next start (`clean_up`).
+fn replace(exe: &Path, bytes: &[u8], expected: &str) -> Result<(), String> {
+    let (new, old) = (beside(exe, ".new"), beside(exe, ".old"));
+    let staged = std::fs::write(&new, bytes)
+        .and_then(|()| std::fs::read(&new))
+        .map_err(|e| e.to_string())
+        .and_then(|saved| if hash(&saved)? == expected { Ok(()) } else { Err("The saved program failed verification.".into()) })
+        .and_then(|()| if old.exists() { std::fs::remove_file(&old).map_err(|e| e.to_string()) } else { Ok(()) })
+        .and_then(|()| std::fs::rename(exe, &old).map_err(|e| e.to_string()));
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&new);
+        return Err(error);
+    }
+    std::fs::rename(&new, exe).map_err(|error| {
+        restore(exe);
+        let _ = std::fs::remove_file(&new);
+        error.to_string()
+    })
+}
+
+/// The old program back in its place.
+fn restore(exe: &Path) {
+    let old = beside(exe, ".old");
+    if old.exists() {
+        let _ = std::fs::remove_file(exe);
+        let _ = std::fs::rename(&old, exe);
+    }
+}
+
+fn run_installer(exe: &Path, bytes: &[u8], expected: &str) -> Result<(), String> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
-    let folder = std::env::temp_dir().join(format!("GearBar-{}-{stamp}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("{FOLDER}{}-{stamp}", std::process::id()));
     std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
     let setup = folder.join(INSTALLER);
     std::fs::write(&setup, bytes).map_err(|e| e.to_string())?;
+    // Nobody can change the file between the check and its start.
     let readonly = std::fs::OpenOptions::new().read(true).share_mode(1).open(&setup).map_err(|e| e.to_string())?;
     let data = std::fs::read(&setup).map_err(|e| e.to_string())?;
     if hash(&data)? != expected {
         return Err("The saved installer failed verification.".into());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut process = std::process::Command::new(&setup);
     process.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTORESTART=1"]);
     if let Some(directory) = exe.parent() {
@@ -118,6 +189,29 @@ pub fn install(release: &Release) -> Result<(), String> {
     process.spawn().map_err(|e| e.to_string())?;
     drop(readonly);
     Ok(())
+}
+
+/// The start of the names of the installer's temporary folders.
+const FOLDER: &str = "GearBar-";
+
+/// Whether `name` is one of the installer's temporary folders: `FOLDER`, two numbers.
+fn is_setup_folder(name: &str) -> bool {
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(FOLDER).and_then(|rest| rest.split_once('-')).is_some_and(|(pid, stamp)| number(pid) && number(stamp))
+}
+
+/// Removes what an update left behind; run a while after the start, when the installer has ended.
+pub fn clean_up() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(beside(&exe, ".old"));
+    }
+    for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(is_setup_folder) {
+            // Only what `run_installer` put there; a folder holding anything else stays.
+            let _ = std::fs::remove_file(entry.path().join(INSTALLER));
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
 }
 
 // WinHTTP transport.
@@ -233,7 +327,7 @@ mod tests {
     #[test]
     fn checksum_accepts_sha256sum_order() {
         let manifest = format!("{SETUP_HASH}  {INSTALLER}\nother  GearBar.exe\n");
-        assert_eq!(checksum(&manifest).as_deref(), Some(SETUP_HASH));
+        assert_eq!(checksum(&manifest, INSTALLER).as_deref(), Some(SETUP_HASH));
     }
 
     #[test]
@@ -242,13 +336,84 @@ mod tests {
             "{INSTALLER}  {}\nGearBar.exe        35a0f68c3ed525104c264cdf1400517a54b2e94599b3db8814cf555c57103ba0\n",
             SETUP_HASH.to_ascii_uppercase()
         );
-        assert_eq!(checksum(&manifest).as_deref(), Some(SETUP_HASH));
+        assert_eq!(checksum(&manifest, INSTALLER).as_deref(), Some(SETUP_HASH));
     }
 
     #[test]
     fn checksum_rejects_missing_or_duplicate_installer_lines() {
-        assert!(checksum("deadbeef  other.exe\n").is_none());
+        assert!(checksum("deadbeef  other.exe\n", INSTALLER).is_none());
         let dup = format!("{SETUP_HASH}  {INSTALLER}\n{SETUP_HASH}  {INSTALLER}\n");
-        assert!(checksum(&dup).is_none());
+        assert!(checksum(&dup, INSTALLER).is_none());
+    }
+
+    fn release(tag: &str, files: &[&str]) -> Value {
+        let assets: Vec<Value> = files
+            .iter()
+            .map(|name| {
+                serde_json::json!({ "name": name, "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/{name}") })
+            })
+            .collect();
+        serde_json::json!({ "draft": false, "prerelease": false, "tag_name": tag, "assets": assets })
+    }
+
+    #[test]
+    fn only_newer_complete_releases_are_offered() {
+        let all = [INSTALLER, PROGRAM, MANIFEST];
+        let found = parse_release(&release("v1.5.0", &all), "1.4.7", PROGRAM).unwrap();
+        assert_eq!((found.version.as_str(), found.file), ("v1.5.0", PROGRAM));
+        assert!(found.download.ends_with("/v1.5.0/GearBar.exe"));
+        assert!(parse_release(&release("v1.10.0", &all), "1.9.9", INSTALLER).is_some());
+        for tag in ["v1.4.7", "v1.4.6", "v1.5.0-beta", "latest"] {
+            assert!(parse_release(&release(tag, &all), "1.4.7", INSTALLER).is_none(), "{tag}");
+        }
+        // Files still being uploaded, or lying elsewhere.
+        assert!(parse_release(&release("v1.5.0", &[INSTALLER]), "1.4.7", INSTALLER).is_none());
+        let mut elsewhere = release("v1.5.0", &all);
+        elsewhere["assets"][0]["browser_download_url"] = "https://example.com/GearBar-Setup.exe".into();
+        assert!(parse_release(&elsewhere, "1.4.7", INSTALLER).is_none());
+        let mut draft = release("v1.5.0", &all);
+        draft["draft"] = true.into();
+        assert!(parse_release(&draft, "1.4.7", INSTALLER).is_none());
+    }
+
+    #[test]
+    fn the_program_is_replaced_in_place() {
+        let folder = std::env::temp_dir().join(format!("gearbar-replace-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("My GearBar.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        assert_eq!(file_for(&exe), PROGRAM);
+        // A bad download changes nothing.
+        assert!(replace(&exe, b"new", SETUP_HASH).is_err());
+        assert_eq!((std::fs::read(&exe).unwrap(), std::fs::read_dir(&folder).unwrap().count()), (b"old".to_vec(), 1));
+        replace(&exe, b"new", &hash(b"new").unwrap()).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        restore(&exe);
+        assert_eq!((std::fs::read(&exe).unwrap(), std::fs::read_dir(&folder).unwrap().count()), (b"old".to_vec(), 1));
+        std::fs::write(folder.join("unins000.exe"), b"").unwrap();
+        assert_eq!(file_for(&exe), INSTALLER);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_own_folders_are_cleaned_up() {
+        assert!(is_setup_folder("GearBar-1234-1766570000000000000"));
+        for name in ["GearBar-Setup", "GearBar-1234", "GearBar-1234-", "GearBar-12-a", "gearbar-12-34x", "Other-12-34"] {
+            assert!(!is_setup_folder(name), "{name}");
+        }
+    }
+
+    /// Downloads and checks both files of the published release; installs nothing.
+    #[test]
+    #[ignore]
+    fn probe_download() {
+        let answer = http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest")).unwrap();
+        let latest = serde_json::from_slice(&answer).unwrap();
+        for file in [INSTALLER, PROGRAM] {
+            let release = parse_release(&latest, "0.0.1", file).unwrap();
+            let (bytes, checksum) = download(&release).unwrap();
+            println!("{} {file}: {} bytes, {checksum}", release.version, bytes.len());
+            assert_eq!(&bytes[..2], b"MZ");
+        }
     }
 }

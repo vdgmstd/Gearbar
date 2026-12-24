@@ -82,6 +82,10 @@ pub enum Icon {
     Power,
     /// Remove a device.
     Delete,
+    /// Every light at once.
+    Light,
+    /// The lights inside the case: motherboard, fans, strips.
+    Board,
 }
 
 impl Icon {}
@@ -129,6 +133,8 @@ impl Icon {
             Icon::Search => '\u{E721}',
             Icon::Power => '\u{E7E8}',
             Icon::Delete => '\u{E74D}',
+            Icon::Light => '\u{EA80}',
+            Icon::Board => '\u{E950}',
             Icon::HeadsetMic => '\u{E95B}',
             Icon::Touchpad => '\u{EFA5}',
             Icon::Numpad => '\u{E8EF}',

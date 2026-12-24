@@ -13,6 +13,9 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
+/// The key of the PC's own battery: the same on every PC.
+pub const PC_BATTERY: &str = "system:battery";
+
 pub fn pc_battery() -> Option<DeviceStatus> {
     let mut power = SYSTEM_POWER_STATUS::default();
     unsafe {
@@ -22,7 +25,7 @@ pub fn pc_battery() -> Option<DeviceStatus> {
         return None;
     }
     Some(DeviceStatus {
-        key: "system:battery".into(),
+        key: PC_BATTERY.into(),
         name: "PC battery".into(),
         kind: DeviceKind::Other,
         percent: i32::from(power.BatteryLifePercent),

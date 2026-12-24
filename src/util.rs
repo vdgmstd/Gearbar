@@ -516,20 +516,15 @@ pub fn fnv1a(s: &str) -> u32 {
 // ---- registry (HKCU) ---------------------------------------------------------------------------
 
 pub fn reg_get_string(subkey: &str, value: &str) -> Option<String> {
-    let mut buf = vec![0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(subkey),
-            &HSTRING::from(value),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
-    };
-    r.is_ok().then(|| from_wide(&buf))
+    let (k, v) = (HSTRING::from(subkey), HSTRING::from(value));
+    let mut size = 0u32;
+    unsafe {
+        // Any length: the settings are one string that grows with every renamed or hidden device.
+        RegGetValueW(HKEY_CURRENT_USER, &k, &v, RRF_RT_REG_SZ, None, None, Some(&mut size)).ok().ok()?;
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        RegGetValueW(HKEY_CURRENT_USER, &k, &v, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)).ok().ok()?;
+        Some(from_wide(&buf))
+    }
 }
 
 pub fn reg_get_dword(subkey: &str, value: &str) -> Option<u32> {
@@ -547,6 +542,39 @@ pub fn reg_get_dword(subkey: &str, value: &str) -> Option<u32> {
         )
     };
     r.is_ok().then_some(v)
+}
+
+pub fn reg_set_dword(subkey: &str, value: &str, data: u32) -> bool {
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(subkey),
+            &HSTRING::from(value),
+            windows::Win32::System::Registry::REG_DWORD.0,
+            Some((&data as *const u32).cast()),
+            4,
+        )
+        .is_ok()
+    }
+}
+
+/// The motherboard's model, as its BIOS names it.
+pub fn motherboard_name() -> Option<String> {
+    let mut buf = [0u16; 128];
+    let mut size = size_of_val(&buf) as u32;
+    let found = unsafe {
+        RegGetValueW(
+            windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+            &HSTRING::from("HARDWARE\\DESCRIPTION\\System\\BIOS"),
+            &HSTRING::from("BaseBoardProduct"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    let name = found.is_ok().then(|| from_wide(&buf).trim().to_string())?;
+    (!name.is_empty()).then_some(name)
 }
 
 pub fn reg_get_binary(subkey: &str, value: &str) -> Option<Vec<u8>> {
@@ -627,9 +655,37 @@ pub fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Re
     .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
+/// Writes a whole file in one step (a temporary one beside it takes its place) and makes its folder
+/// when that is missing: after an error the file is as before.
+pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".tmp");
+    let temporary = path.with_file_name(name);
+    let written = std::fs::write(&temporary, bytes).and_then(|()| replace_file(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Long settings must come back whole: read as missing, they would be replaced by defaults.
+    #[test]
+    fn long_registry_strings_round_trip() {
+        let value = format!("Test-{}", std::process::id());
+        let text = "настройки ".repeat(1_000);
+        assert!(reg_set_string("Software\\GearBar", &value, &text));
+        let read = reg_get_string("Software\\GearBar", &value);
+        assert!(reg_delete_value("Software\\GearBar", &value));
+        assert_eq!(read.as_deref(), Some(text.as_str()));
+        assert_eq!(reg_get_string("Software\\GearBar", &value), None);
+    }
 
     #[test]
     fn names_say_the_kind() {

@@ -1,19 +1,24 @@
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case)] // the binary is named GearBar.exe
 
+mod acrylic;
 mod anim;
 mod app_icon;
+mod backup;
 mod chart;
 mod compatible;
 mod dpi;
 mod estimate;
 mod fluent;
 mod flyout;
+mod frame;
 #[cfg(test)]
 mod frame_capture;
 mod hid_wake;
 mod history;
 mod hover_card;
+mod key_input;
+mod lighting_window;
 mod preferences;
 mod raw_wake;
 mod remembered;
@@ -21,6 +26,7 @@ mod remembered;
 mod render_test;
 mod settings_window;
 mod setup;
+mod slider;
 mod soft_shadow;
 mod strip;
 mod support;
