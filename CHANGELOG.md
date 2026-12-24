@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 [Semantic Versioning](https://semver.org/). Each section below becomes the description of the
 matching GitHub release.
 
+## [Unreleased]
+
+### Added
+
+- **Lighting**: control the lights of keyboards, mice, motherboards, case fans and hubs from the flyout. Switch,
+  brightness, any colour, ready colours, breathing and rainbow, for one light or all at once. The choice is
+  remembered and shown again after a restart, after sleep and when a device comes back.
+- Lighting drivers for Windows Dynamic Lighting, Razer, ASUS ROG / TUF, SteelSeries, Logitech G, NZXT, Lian Li,
+  Cooler Master and HyperX. Confirmed on a Razer BlackWidow V4 Pro, a Razer Basilisk V3 Pro and a Gigabyte
+  B850M EAGLE WIFI7; the others wait for a confirmation on hardware.
+
+### Fixed
+
+- ASUS ROG / TUF mice always showed as asleep on their receiver and not at all on the cable.
+- Settings longer than about 1000 characters were read as missing and replaced with the defaults.
+- The flyout closed when a slider was dragged past its edge.
+
 ## [1.4.7] - 2026-12-17
 
 First public release of GearBar on GitHub: wireless device batteries right on the Windows taskbar.
