@@ -695,16 +695,11 @@ impl Worker {
     fn resume_streams(&mut self, again: &Again) {
         for (driver, target) in &self.targets {
             let Some(look) = self.chosen.get(&target.key).filter(|look| look.on && look.effect.is_drawn()) else { continue };
-            // Something else was chosen in Windows' settings: that counts, unless it is only what the
-            // light showed before a stream just started.
-            let stream = self.streams.get(&target.key);
-            let left_by_us = stream.is_none() && target.current == Some(look.left());
-            let own = target.current.is_none_or(|now| now.on && now.effect == Effect::Device);
-            if self.given.contains(&target.key) || !own && !left_by_us && stream.is_none_or(Stream::drawing) {
-                if let Some(stream) = self.streams.remove(&target.key) {
-                    self.given.insert(target.key.clone());
-                    stream.abandon();
-                }
+            // Something else was chosen in Windows' settings: that counts. A light being drawn on
+            // is left to its stream, which looks after that itself: what was read here can be from
+            // before it took the light over.
+            let own = target.current.is_none_or(|now| now.on && now.effect == Effect::Device) || target.current == Some(look.left());
+            if self.given.contains(&target.key) || !own && !self.streams.contains_key(&target.key) {
                 continue;
             }
             if again.includes(product_of(target))
