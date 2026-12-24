@@ -7,6 +7,35 @@ matching GitHub release.
 
 ## [Unreleased]
 
+## [1.7.5] - 2026-12-24
+
+Honest battery levels: no more old or empty values shown as live, and Sony earbuds read over their own protocol.
+
+### Added
+
+- **Sony headphones and earbuds over Bluetooth** read with Sony's own protocol, the one of the Headphones Connect app:
+  each bud and the case of the WF-1000XM3 / XM4 / XM5, LinkBuds, WF-C… and WF-SP800N, and the WH-1000XM2 … XM6,
+  WH-CH720N, ULT WEAR and WI- headphones. It works with the hands-free microphone off, where Windows has no level. GearBar
+  only asks for the battery, in a short connection every few minutes, and changes nothing on the device.
+
+### Fixed
+
+- Bluetooth headphones and earbuds no longer show a level Windows read days ago. Windows only gets their level over the
+  hands-free link; while the hands-free microphone is off (also GearBar's own *turn off the microphone* option) the level
+  shows "?" with *Level unknown: microphone is off*, instead of e.g. 2 % for full earbuds. Right after connecting, the
+  level from the last connection is not shown until the device reports again.
+- Fast Pair earbuds get their left and right levels again; phones that answer over Bluetooth LE no longer fall back to
+  an old hands-free level when one read fails.
+- A device that charges without reporting a level shows "?" and charging, instead of its level from before charging as
+  asleep (Razer Nari and others).
+- Devices that are off or not measured yet no longer show 0 % (Razer Barracuda X, Logitech G435 and G930, Audeze
+  Maxwell, VGN Dragonfly, evision keyboards, HID++ mice that do not know their level, 8BitDo Ultimate 2C), and Xbox
+  pads with an unknown battery no longer show 5 % with a low-battery notice.
+- Old levels are no longer shown as live: MCHOSE keyboards that stopped answering, a SteelSeries Arctis 9 that is off,
+  a Razer BlackShark V3 that does not know its level yet, the cable's charging on an evision keyboard after unplugging,
+  and a Ninjutso mouse that answers "asleep" first. A Sony PULSE 3D keeps its level while charging instead of showing
+  as asleep.
+
 ## [1.7.4] - 2026-12-24
 
 Lighting for keyboards, mice and cases, automatic updates, and a backup of everything you set up.
@@ -84,6 +113,7 @@ First public release of GearBar on GitHub: wireless device batteries right on th
 - README in English and Russian with screenshots and the device coverage table.
 - GPL-3.0-or-later `LICENSE` and a `NOTICE` crediting the author and the protocol references.
 
-[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.4...develop
+[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.5...develop
+[1.7.5]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.5
 [1.7.4]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.4
 [1.4.7]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.4.7

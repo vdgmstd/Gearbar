@@ -70,10 +70,15 @@ fn arctis7(d: &HidDev, pid: u16) -> Option<DeviceStatus> {
     Some(s)
 }
 
-/// Arctis 9: 00 20 -> [3] raw (0x64..0x9A), [4]==01 charging.
+/// Arctis 9: 00 20 -> [1] 01 on / 03 off, [3] raw (0x64..0x9A), [4]==01 charging (HaloBattery
+/// PR #60 and GregHilston/toolbox measured the off state; the dongle repeats an old level then).
 fn arctis9(d: &HidDev, pid: u16) -> Option<DeviceStatus> {
     let r = write_read(d, &[0x00, 0x20], 1000).filter(|r| r.len() >= 5)?;
     let mut s = headset(pid, "SteelSeries Arctis 9");
+    if r[1] == 0x03 {
+        s.connected = false;
+        return Some(s);
+    }
     s.percent = map_to_100(r[3] as i32, 0x64, 0x9A);
     s.charging = r[4] == 0x01;
     Some(s)

@@ -214,7 +214,7 @@ The table lists the families with dedicated drivers; detailed notes per model ar
 | 🎧 | **HyperX** | Cloud Alpha Wireless · Cloud Alpha 2 · Cloud II Wireless · Cloud II Core · Cloud III / III S Wireless · Cloud Flight |
 | 🎧 | **SteelSeries** | Arctis Nova family · Arctis 1 / 7 / 9 / Pro Wireless · GameBuds |
 | 🎧 | **Corsair** | Void / Void Pro / Void Elite · HS70 / HS70 Pro · HS80 MAX · Virtuoso |
-| 🎧 | **Sony** | INZONE H5 · PULSE 3D |
+| 🎧 | **Sony** | INZONE H5 · PULSE 3D · over Bluetooth, each bud and the case: WF-1000XM3 / XM4 / XM5 · LinkBuds · LinkBuds S · WF-C500 / C510 / C700N / C710N · WF-SP800N; headphones WH-1000XM2 … XM6 · WH-CH720N · ULT WEAR · WI-C100 · WI-SP600N |
 | 🎧 | **More headsets** | Audeze Maxwell / Maxwell 2 · JBL Quantum 800 · Turtle Beach Atlas Air · ROCCAT Syn Max Air · Fractal Design Scape · ASUS ROG Pelta · Jabra (Link 390) · MCHOSE V9 Pro / V9 Pro 2 / X9 · ATK Mercury M1 |
 | 🎵 | **Earbuds** | Apple AirPods & Beats · Motorola Moto Buds · any Bluetooth earbuds that report battery to Windows |
 | 🖱️ | **Logitech** | HID++ mice and keyboards on Unifying, Bolt, LIGHTSPEED and Nano receivers, wired or Bluetooth (e.g. G305, PRO X2 SUPERSTRIKE), with no per-model list · Logitech G HUB |

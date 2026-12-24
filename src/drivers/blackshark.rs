@@ -111,7 +111,10 @@ fn listener(c: HidColl) {
                         s.last_reply = Some(Instant::now());
                         s.silent = false;
                     }),
+                    // "Not known yet" (e.g. just switched on, maybe after charging off): the level
+                    // from before is no longer the headset's.
                     Some(Report::Unknown) => with(pid, |s| {
+                        s.level = None;
                         s.last_reply = Some(Instant::now());
                         s.silent = false;
                     }),

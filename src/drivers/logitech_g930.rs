@@ -35,10 +35,11 @@ fn query(c: &HidColl) -> Option<i32> {
     if !d.set_feature_exact(&request()) {
         return None;
     }
-    // HeadsetControl reads the feature report three times with 100 ms gaps.
+    // HeadsetControl reads the feature report three times with 100 ms gaps. A raw 0 is no reading
+    // (the request itself has 0 there): it would show as 0 % and raise a low-battery alert.
     let mut last = None;
     for i in 0..3 {
-        if let Some(buf) = d.get_feature_exact(0xFF, LEN).filter(|b| b.len() >= 14) {
+        if let Some(buf) = d.get_feature_exact(0xFF, LEN).filter(|b| b.len() >= 14 && b[13] != 0) {
             last = Some(percent(buf[13]));
         }
         if i < 2 {

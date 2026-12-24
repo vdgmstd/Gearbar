@@ -466,3 +466,5 @@ For the wave and the scenes = สำหรับคลื่นและฉา�
 Key presses = การกดปุ่ม
 Keys flare up when you press them. GearBar does not store what you type. = ปุ่มจะสว่างขึ้นเมื่อกด GearBar ไม่เก็บสิ่งที่คุณพิมพ์
 The scene's own colours = สีของฉากเอง
+Level unknown: microphone is off = ไม่ทราบระดับแบตเตอรี่: ไมโครโฟนปิดอยู่
+waiting for battery level = กำลังรอระดับแบตเตอรี่

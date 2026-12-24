@@ -74,23 +74,26 @@ pub fn request(seq: u16, vgn: bool) -> [u8; 32] {
 }
 
 /// Some(Some((level, charging))) for the reply to `seq`, Some(None) for a reply with an invalid
-/// value, None for any other report (report id included).
+/// value (0 included: the request read back looks like a reply with level 0, and the sibling 320F
+/// dongle documents 0 as "no reading yet"), None for any other report (report id included).
 pub fn parse(r: &[u8], seq: u16) -> Option<Option<(i32, bool)>> {
     let [lo, hi] = seq.to_le_bytes();
     if r.len() < 10 || r[0] != REPORT || r[1] != lo || r[2] != hi || r[3] != CMD_BATTERY || r[5] != 0 || r[6] != 0 {
         return None;
     }
-    Some((r[8] <= 100 && r[9] <= 2).then(|| (r[8] as i32, r[9] != 0)))
+    Some((r[8] > 0 && r[8] <= 100 && r[9] <= 2).then(|| (r[8] as i32, r[9] != 0)))
 }
 
 struct State {
     seq: u16,
     next_ask: Option<Instant>,
     last: Option<(i32, bool)>,
+    /// `last` came over the cable (charging): the receiver asks again at once, not in 10 minutes.
+    from_cable: bool,
     answered_once: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { seq: 0, next_ask: None, last: None, answered_once: false });
+static STATE: Mutex<State> = Mutex::new(State { seq: 0, next_ask: None, last: None, from_cable: false, answered_once: false });
 
 fn read(c: &HidColl, seq: u16, vgn: bool) -> Option<(i32, bool)> {
     let d = HidDev::open(c)?;
@@ -120,7 +123,7 @@ pub fn poll(ctx: &mut PollContext) {
         };
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if cable || st.next_ask.is_none_or(|t| now >= t) {
+        if cable || st.from_cable || st.next_ask.is_none_or(|t| now >= t) {
             st.seq = st.seq % 0xFFFF + 1;
             let got = read(c, st.seq, vgn);
             st.next_ask = Some(now + if got.is_some() || cable { RECEIVER_EVERY } else { SILENT_EVERY });
@@ -128,6 +131,7 @@ pub fn poll(ctx: &mut PollContext) {
                 st.answered_once = true;
             }
             st.last = got;
+            st.from_cable = cable;
         }
         let (reading, answered_once) = (st.last, st.answered_once);
         drop(st);
@@ -197,6 +201,12 @@ mod tests {
         assert_eq!(parse(&r, 5), Some(Some((93, true))));
         r[8] = 101;
         assert_eq!(parse(&r, 5), Some(None));
+    }
+
+    #[test]
+    fn the_request_read_back_is_no_level() {
+        let echo = request(5, true);
+        assert_eq!(parse(&echo, 5), Some(None));
     }
 
     #[test]

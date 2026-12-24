@@ -73,7 +73,11 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
 fn query(user: u32, ty: BATTERY_DEVTYPE) -> Option<XINPUT_BATTERY_INFORMATION> {
     let mut bi = XINPUT_BATTERY_INFORMATION::default();
     let ok = unsafe { XInputGetBatteryInformation(user, ty, &mut bi) } == 0;
-    (ok && bi.BatteryType != BATTERY_TYPE_DISCONNECTED && bi.BatteryType != BATTERY_TYPE_WIRED).then_some(bi)
+    // The level is only valid for a known battery type (an unknown one reads "empty": 5 % and a
+    // low-battery alert for a pad that may be full).
+    let known =
+        bi.BatteryType != BATTERY_TYPE_DISCONNECTED && bi.BatteryType != BATTERY_TYPE_WIRED && bi.BatteryType != BATTERY_TYPE_UNKNOWN;
+    (ok && known).then_some(bi)
 }
 
 // XInput 1.4 exposes the slot's VID/PID via ordinal 108 (also used by SDL).
@@ -104,7 +108,8 @@ fn slot_product(user: u32) -> Option<(u16, u16)> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    let bt_xbox = ctx.out.iter().any(|s| s.via == "Bluetooth" && s.name.contains("Xbox"));
+    // A Bluetooth entry with no level does not stand in for the precise readings.
+    let bt_xbox = ctx.out.iter().any(|s| s.via == "Bluetooth" && s.name.contains("Xbox") && s.percent >= 0);
     // Windows.Gaming.Input loads a whole input stack into the process, so it is only used when an
     // Xbox-type controller is actually there: an XInput slot in use, or a Microsoft / GameSir gamepad
     // collection (Bluetooth controllers).
@@ -142,9 +147,6 @@ pub fn poll(ctx: &mut PollContext) {
                 }
             } else {
                 let Some(bi) = query(user, ty) else { continue };
-                if bi.BatteryType == BATTERY_TYPE_UNKNOWN {
-                    continue;
-                }
                 // Xbox One / Series controllers echo their own battery for the headset query.
                 if pad.is_some_and(|p| p.BatteryType == bi.BatteryType && p.BatteryLevel == bi.BatteryLevel) {
                     continue;

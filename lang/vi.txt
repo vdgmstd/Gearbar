@@ -466,3 +466,5 @@ For the wave and the scenes = Dành cho sóng và các cảnh
 Key presses = Nhấn phím
 Keys flare up when you press them. GearBar does not store what you type. = Phím sáng lên khi bạn nhấn. GearBar không lưu những gì bạn gõ.
 The scene's own colours = Màu riêng của cảnh
+Level unknown: microphone is off = Không rõ mức pin: micrô đang tắt
+waiting for battery level = đang chờ mức pin

@@ -466,3 +466,5 @@ For the wave and the scenes = Для волны и сцен
 Key presses = Нажатия
 Keys flare up when you press them. GearBar does not store what you type. = Клавиши вспыхивают при нажатии. GearBar не хранит то, что вы печатаете.
 The scene's own colours = Собственные цвета сцены
+Level unknown: microphone is off = Заряд неизвестен: микрофон выключен
+waiting for battery level = ожидание уровня заряда

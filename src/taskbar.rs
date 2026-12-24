@@ -216,6 +216,21 @@ const HOLD: Duration = Duration::from_secs(3);
 
 /// Right after a plug/unplug: a device that was online and now reads only as off/asleep, behind
 /// hardware that is still plugged, keeps its last reading (missing ones are kept in `receive`).
+/// A reading worth showing: one with a level, or a device on power that reports none (many headsets
+/// send no level while they charge): that one shows "?" and charging, not its level from before
+/// charging as asleep. Readings without either are dropped, so the device keeps its last reading
+/// (dimmed as asleep or off after a while).
+fn level_or_charging(mut reading: DeviceStatus) -> Option<DeviceStatus> {
+    if reading.percent < 0 && reading.level_text.is_empty() && reading.connected && !reading.asleep && (reading.charging || reading.full) {
+        if reading.full {
+            reading.percent = 100;
+        } else {
+            reading.level_text = "?".into();
+        }
+    }
+    (reading.percent >= 0 || !reading.level_text.is_empty()).then_some(reading)
+}
+
 fn hold_online(observed: &mut Vec<DeviceStatus>, previous: &[DeviceStatus], plugged: impl Fn((u16, u16)) -> bool) {
     let online = |reading: &DeviceStatus| reading.connected && !reading.asleep;
     for before in previous {
@@ -744,7 +759,7 @@ impl State {
     fn receive(&mut self) -> bool {
         match self.pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(incoming)) => {
-                let mut observed: Vec<_> = incoming.into_iter().filter(|d| d.percent >= 0 || !d.level_text.is_empty()).collect();
+                let mut observed: Vec<_> = incoming.into_iter().filter_map(level_or_charging).collect();
                 crate::compatible::collapse_duplicates(&mut observed);
                 for current in &observed {
                     self.misses.remove(&current.key);
@@ -2989,6 +3004,23 @@ fn current_displays() -> BTreeSet<String> {
 #[cfg(test)]
 mod hold_tests {
     use super::*;
+
+    #[test]
+    fn charging_without_a_level_is_shown_as_charging() {
+        let headset = DeviceStatus { key: "razer:nari".into(), percent: -1, charging: true, ..Default::default() };
+        let shown = level_or_charging(headset.clone()).unwrap();
+        assert_eq!((shown.percent, shown.level_text.as_str(), shown.charging), (-1, "?", true));
+        assert_eq!(level_or_charging(DeviceStatus { charging: false, full: true, ..headset.clone() }).map(|r| r.percent), Some(100));
+        // No level and not on power, or off: dropped (the last reading stays).
+        assert!(level_or_charging(DeviceStatus { charging: false, ..headset.clone() }).is_none());
+        assert!(level_or_charging(DeviceStatus { connected: false, ..headset.clone() }).is_none());
+        // A level, or a coarse one, passes as it is.
+        assert_eq!(level_or_charging(DeviceStatus { percent: 40, ..headset.clone() }).map(|r| r.level_text), Some(String::new()));
+        assert_eq!(
+            level_or_charging(DeviceStatus { level_text: "Low".into(), charging: false, ..headset }).map(|r| r.level_text),
+            Some("Low".into())
+        );
+    }
 
     fn mouse(connected: bool, charging: bool) -> DeviceStatus {
         DeviceStatus {

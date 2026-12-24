@@ -466,3 +466,5 @@ For the wave and the scenes = Dalga ve sahneler için
 Key presses = Tuş vuruşu
 Keys flare up when you press them. GearBar does not store what you type. = Tuşlar basınca parlar. GearBar yazdıklarınızı saklamaz.
 The scene's own colours = Sahnenin kendi renkleri
+Level unknown: microphone is off = Seviye bilinmiyor: mikrofon kapalı
+waiting for battery level = pil seviyesi bekleniyor

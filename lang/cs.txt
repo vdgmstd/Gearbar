@@ -466,3 +466,5 @@ For the wave and the scenes = Pro vlnu a scény
 Key presses = Stisky kláves
 Keys flare up when you press them. GearBar does not store what you type. = Klávesy se při stisku rozzáří. GearBar neukládá, co píšete.
 The scene's own colours = Vlastní barvy scény
+Level unknown: microphone is off = Stav baterie neznámý: mikrofon je vypnutý
+waiting for battery level = čekání na stav baterie

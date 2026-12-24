@@ -20,7 +20,8 @@ fn ultimate2c_reply(reply: &[u8]) -> Option<(u8, bool)> {
     }
     let status = reply[14];
     let percent = status & 0x7F;
-    (percent <= 100).then_some((percent, status & 0x80 != 0 && percent < 100))
+    // 1..=100 like the Ultimate 2's reply: a 0 here is another report, not an empty pad.
+    (1..=100).contains(&percent).then_some((percent, status & 0x80 != 0 && percent < 100))
 }
 
 fn read_ultimate2c(channel: &HidColl) -> Option<(i32, bool)> {
@@ -111,5 +112,8 @@ mod tests {
         pad[14] = 0x80 | 55;
         assert_eq!(ultimate2c_reply(&pad), Some((55, true)));
         assert_eq!(ultimate2c_reply(&pad[..14]), None);
+        // A 0 there is another report, not an empty pad.
+        pad[14] = 0;
+        assert_eq!(ultimate2c_reply(&pad), None);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "gearbar"
-version = "1.7.4"
+version = "1.7.5"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -40,6 +40,7 @@ features = [
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Networking_WinHttp",
+  "Win32_Networking_WinSock",
   "Win32_Security_Cryptography",
   "Win32_Security",
   "Win32_Devices_Bluetooth",

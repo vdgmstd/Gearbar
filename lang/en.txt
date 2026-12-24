@@ -466,3 +466,5 @@ For the wave and the scenes = For the wave and the scenes
 Key presses = Key presses
 Keys flare up when you press them. GearBar does not store what you type. = Keys flare up when you press them. GearBar does not store what you type.
 The scene's own colours = The scene's own colours
+Level unknown: microphone is off = Level unknown: microphone is off
+waiting for battery level = waiting for battery level
