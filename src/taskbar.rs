@@ -22,6 +22,7 @@ use windows::core::BOOL;
 use windows::core::{PCWSTR, w};
 
 use gearbar::device::{self, DeviceKind, DeviceStatus, retain_missing_device};
+use gearbar::lighting::Again;
 use gearbar::{
     i18n::{tr, trf},
     lighting, tray_probe, ui_fonts,
@@ -68,6 +69,8 @@ const NOTICE_TIMER: usize = 3;
 const DEVICE_CHANGE_TIMER: usize = 4;
 /// One-shot: a read is due sooner than the 1 s tick (plug/unplug follow-ups).
 const POLL_TIMER: usize = 5;
+/// How long the lighting worker's own traffic can take.
+const LIGHTS_QUIET: Duration = Duration::from_secs(3);
 const RESUME_TIMER: usize = 6;
 /// How long after the PC wakes up the lights are shown again: USB devices restart meanwhile.
 const RESUME_MS: u32 = 5000;
@@ -135,6 +138,8 @@ struct State {
     lights_worker: Option<(mpsc::Sender<lighting::Command>, Receiver<lighting::Found>)>,
     /// Counts the changes sent to the worker: an answer to an earlier one is out of date.
     lights_seq: u32,
+    /// Until then the replies receivers send may be answers to the lighting worker, not a wake-up.
+    lights_quiet_until: Instant,
 }
 
 /// What the sound fix found for one Bluetooth device.
@@ -389,7 +394,7 @@ impl State {
         let listen = idle && Instant::now() >= self.next_wake_check;
         let mice = if listen { sleeping(true) } else { Vec::new() };
         crate::raw_wake::sync(CONTROLLER.get(), &mice);
-        let others = if listen { sleeping(false) } else { Vec::new() };
+        let others = if listen && Instant::now() >= self.lights_quiet_until { sleeping(false) } else { Vec::new() };
         crate::hid_wake::sync(&others);
         if idle && crate::hid_wake::woke() {
             self.wake_poll = true;
@@ -448,11 +453,12 @@ impl State {
         }
         let controller = CONTROLLER.get().0 as isize;
         self.lights_worker = Some(lighting::start(self.preferences.lights.clone(), move || notify_read_done(controller)));
-        self.scan_lights(false);
+        self.scan_lights(Again::No);
     }
 
-    /// Looks for lights; with `again`, the chosen looks are also shown once more.
-    fn scan_lights(&self, again: bool) {
+    /// Looks for lights and shows the chosen looks on new ones, and once more on those of `again`.
+    fn scan_lights(&mut self, again: Again) {
+        self.lights_quiet_until = Instant::now() + LIGHTS_QUIET;
         if let Some((commands, _)) = &self.lights_worker {
             let _ = commands.send(lighting::Command::Scan { again });
         }
@@ -474,18 +480,19 @@ impl State {
             self.preferences.save();
         }
         self.lights_seq = self.lights_seq.wrapping_add(1);
+        self.lights_quiet_until = Instant::now() + LIGHTS_QUIET;
         if let Some((commands, _)) = &self.lights_worker {
             let _ = commands.send(lighting::Command::Show { seq: self.lights_seq, looks, settled });
         }
     }
 
-    /// Takes what the lighting worker found; true when the lights changed.
+    /// Takes what the lighting worker found; true when there was something. The flyout compares it
+    /// with its own copy, which can be ahead of this one.
     fn check_lights(&mut self) -> bool {
         let Some((_, results)) = &self.lights_worker else { return false };
         let Some(found) = results.try_iter().last().filter(|found| found.seq == self.lights_seq) else { return false };
-        let changed = self.lights != found.lights;
         self.lights = found.lights;
-        changed
+        true
     }
 
     /// "Fix Bluetooth sound quality": after each read, Bluetooth devices that came online (or were
@@ -608,6 +615,9 @@ impl State {
             return;
         }
         device::invalidate_hid_cache();
+        if let Some((commands, _)) = &self.lights_worker {
+            let _ = commands.send(lighting::Command::Changed);
+        }
         self.presence_urgent = true;
         self.device_change_followups = FOLLOW_UPS.len() as u8;
         self.hold_until = Some(Instant::now() + HOLD);
@@ -682,9 +692,14 @@ impl State {
                     self.wake_poll = false;
                 }
                 // Cables and receivers settle in steps, and a mouse switched on again has lost its look.
-                let came_on = self.readings.iter().any(|r| r.connected && !r.asleep && !online_before.contains(&r.key));
-                if came_on || self.presence_urgent {
-                    self.scan_lights(came_on);
+                let came_on: Vec<(u16, u16)> = self
+                    .readings
+                    .iter()
+                    .filter(|r| r.connected && !r.asleep && !online_before.contains(&r.key))
+                    .filter_map(|r| r.hw)
+                    .collect();
+                if !came_on.is_empty() || self.presence_urgent {
+                    self.scan_lights(Again::Only(came_on));
                 }
                 self.after_read_wake();
                 self.queue_mic_fix();
@@ -877,6 +892,7 @@ unsafe fn run_window(demo: bool, updated: bool) {
                 lights: if demo { lighting::sample() } else { Vec::new() },
                 lights_worker: None,
                 lights_seq: 0,
+                lights_quiet_until: Instant::now(),
             })
         });
         STATE.with(|state| {
@@ -984,8 +1000,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_TIMER if wparam.0 == RESUME_TIMER => {
                 let _ = KillTimer(Some(window), RESUME_TIMER);
                 STATE.with(|state| {
-                    if let Some(state) = state.borrow().as_ref() {
-                        state.scan_lights(true);
+                    if let Some(state) = state.borrow_mut().as_mut() {
+                        state.scan_lights(Again::All);
                     }
                 });
                 LRESULT(0)
@@ -1608,9 +1624,9 @@ fn open_flyout_at_with_side(anchor: POINT, cascade_open_right: Option<bool>) {
     });
     // Shown as last known; a look around for lights runs meanwhile.
     let lights = STATE.with(|state| {
-        let state = state.borrow();
-        let state = state.as_ref().unwrap();
-        state.scan_lights(false);
+        let mut state = state.borrow_mut();
+        let state = state.as_mut().unwrap();
+        state.scan_lights(Again::No);
         state.lights.clone()
     });
     flyout::set_lights(&lights);
@@ -1720,7 +1736,7 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
         1 => STATE.with(|state| {
             let mut state = state.borrow_mut();
             let state = state.as_mut().unwrap();
-            state.scan_lights(false);
+            state.scan_lights(Again::No);
             state.poll();
         }),
         27 => {

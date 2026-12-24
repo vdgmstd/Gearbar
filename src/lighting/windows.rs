@@ -17,20 +17,24 @@
 //! Checked on a Gigabyte B850M EAGLE WIFI7 (048D:5711).
 use super::{Driver, Effect, Kind, Look, Shown, Target, key_of};
 use crate::device::DeviceKind;
+use crate::drivers::razer::clean_name;
 use crate::hid::{self, HidColl};
 use crate::util::{guess_kind, motherboard_name, reg_get_dword, reg_set_dword};
 
-pub(super) const DRIVER: Driver = Driver { find, show, holds: |_| true, volatile: false, dims: |_| false };
+pub(super) const DRIVER: Driver = Driver { find, show, holds: |_| true, again: None, blind: |_| false, dims: |_| false };
 
 const ROOT: &str = "Software\\Microsoft\\Lighting";
+const ACCENT: &str = "Software\\Microsoft\\Windows\\DWM";
 /// ITE, whose lighting chips sit on motherboards.
 const ITE: u16 = 0x048D;
+const RAZER: u16 = 0x1532;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Stored {
     enabled: u32,
     effect: u32,
     accent: u32,
+    /// The accent colour while the light follows it.
     color: u32,
     brightness: u32,
 }
@@ -42,11 +46,14 @@ fn settings_of(path: &str) -> String {
 /// None: Windows has not taken this device in.
 fn stored(subkey: &str) -> Option<Stored> {
     let value = |name: &str, missing: u32| reg_get_dword(subkey, name).unwrap_or(missing);
+    let accent = value("UseSystemAccentColor", 0);
+    // The accent colour is stored in the same order, 0xAABBGGRR.
+    let color = if accent != 0 { reg_get_dword(ACCENT, "AccentColor") } else { None };
     Some(Stored {
         enabled: reg_get_dword(subkey, "AmbientLightingEnabled")?,
         effect: value("EffectType", 0),
-        accent: value("UseSystemAccentColor", 0),
-        color: value("Color", 0xFFFF_FFFF),
+        accent,
+        color: color.unwrap_or_else(|| value("Color", 0xFFFF_FFFF)),
         brightness: value("Brightness", 100),
     })
 }
@@ -61,8 +68,7 @@ fn look_of(s: Stored) -> Look {
             (_, 1) => Effect::Breathing,
             _ => Effect::Rainbow,
         },
-        // The accent colour is not looked up: white until a colour is picked.
-        color: if s.accent != 0 { 0x00FF_FFFF } else { s.color & 0x00FF_FFFF },
+        color: s.color & 0x00FF_FFFF,
         brightness: if brightness == 0 { 100 } else { brightness },
     }
 }
@@ -71,7 +77,15 @@ fn look_of(s: Stored) -> Look {
 /// so that the device lights up with the look complete.
 fn changes(now: Stored, look: &Look) -> Vec<(&'static str, u32)> {
     if look.on && look.effect == Effect::Device {
-        return if now.enabled == 0 { vec![] } else { vec![("AmbientLightingEnabled", 0)] };
+        // The switch first here: the light must not flash up in the old colour.
+        let mut list = Vec::new();
+        if now.enabled != 0 {
+            list.push(("AmbientLightingEnabled", 0));
+        }
+        if now.brightness == 0 {
+            list.push(("Brightness", u32::from(look.level(100))));
+        }
+        return list;
     }
     let mut list = Vec::new();
     if look.on {
@@ -80,14 +94,15 @@ fn changes(now: Stored, look: &Look) -> Vec<(&'static str, u32)> {
             Effect::Rainbow => 2,
             _ => 0,
         };
-        let color = 0xFF00_0000 | look.color;
-        if look.effect.has_color() && now.color != color {
-            list.push(("Color", color));
+        // A light that follows the accent colour goes on doing so until another colour is picked.
+        if look.effect.has_color() && now.color & 0x00FF_FFFF != look.color {
+            list.push(("Color", 0xFF00_0000 | look.color));
+            if now.accent != 0 {
+                list.push(("UseSystemAccentColor", 0));
+            }
         }
-        if look.effect.has_color() && now.accent != 0 {
-            list.push(("UseSystemAccentColor", 0));
-        }
-        if now.effect != effect {
+        // Windows' other moving effects count as the rainbow and stay what they are.
+        if look_of(Stored { enabled: 1, ..now }).effect != look.effect {
             list.extend([("EffectType", effect), ("EffectMode", 0)]);
         }
     }
@@ -112,22 +127,27 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
         .filter_map(|c| {
             let current = look_of(stored(&settings_of(&c.path))?);
             let product = hid::product_string(c);
-            let (name, kind) = match motherboard_name().filter(|_| c.vid == ITE) {
-                Some(board) => (board, Kind::Case),
-                None => (product, Kind::Case),
+            let name = match motherboard_name().filter(|_| c.vid == ITE) {
+                Some(board) => board,
+                None if product.is_empty() => format!("{:04X}:{:04X}", c.vid, c.pid),
+                // The name its own driver would give it.
+                None if c.vid == RAZER => clean_name(product),
+                None => product,
             };
             let kind = match guess_kind(&name) {
-                DeviceKind::Other => kind,
+                // "RGB Controller" is a hub, not a gamepad.
+                DeviceKind::Other | DeviceKind::Gamepad => Kind::Case,
                 known => Kind::Device(known),
             };
             Some(Target {
                 key: key_of(c.vid, &name),
-                name: if name.is_empty() { format!("{:04X}:{:04X}", c.vid, c.pid) } else { name },
+                name,
                 kind,
                 effects: vec![Effect::Solid, Effect::Breathing, Effect::Rainbow, Effect::Device],
                 coll: c.clone(),
                 data: Vec::new(),
                 current: Some(current),
+                level: None,
             })
         })
         .collect()
@@ -175,9 +195,23 @@ mod tests {
         assert!(changes(OWN, &Look::UNTOUCHED).is_empty());
     }
 
+    /// Off and on, or another brightness, leaves the user's accent colour and moving effect alone.
+    #[test]
+    fn what_was_not_changed_stays() {
+        let accent = look_of(ACCENT);
+        assert_eq!(changes(ACCENT, &Look { on: false, ..accent }), [("Brightness", 0)]);
+        assert_eq!(changes(Stored { brightness: 0, ..ACCENT }, &accent), [("Brightness", 100)]);
+        assert_eq!(changes(ACCENT, &Look { color: 0x00FF_FFFF, ..accent }), [("Color", 0xFFFF_FFFF), ("UseSystemAccentColor", 0)]);
+        let wave = Stored { effect: 4, ..ACCENT };
+        assert_eq!(changes(wave, &Look { brightness: 30, ..look_of(wave) }), [("Brightness", 30)]);
+        // Its own lighting, switched off here and on again: Windows' brightness comes back too.
+        let off = Stored { enabled: 1, brightness: 0, ..OWN };
+        assert_eq!(changes(off, &look_of(OWN)), [("AmbientLightingEnabled", 0), ("Brightness", 100)]);
+    }
+
     #[test]
     fn stored_looks_are_read() {
-        assert_eq!(look_of(OWN), Look::UNTOUCHED);
+        assert_eq!(look_of(OWN), Look { color: 0x00D4_7800, ..Look::UNTOUCHED });
         assert_eq!(look_of(Stored { accent: 0, color: 0xFF00_00FF, ..ACCENT }), RED);
         assert!(!look_of(Stored { brightness: 0, ..ACCENT }).on);
         assert_eq!(look_of(Stored { effect: 5, ..ACCENT }).effect, Effect::Rainbow);

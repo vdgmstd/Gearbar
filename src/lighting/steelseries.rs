@@ -37,9 +37,16 @@ use crate::device::DeviceKind;
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, sleep_ms};
 
-pub(super) const DRIVER: Driver = Driver { find: find_volatile, show, holds: |_| true, volatile: true, dims: |_| false };
+pub(super) const DRIVER: Driver = Driver {
+    find: find_volatile,
+    show,
+    holds: |_| true,
+    again: Some(|target, look| show(target, look, true)),
+    blind: |target| matches!(group_of(target), Some(Apex(Gen::Air))),
+    dims: |target| matches!(group_of(target), Some(Apex3 | Apex3Tkl)),
+};
 /// Not shown again after a power loss: that would be one more write to its memory.
-pub(super) const RIVAL_5: Driver = Driver { find: find_rival_5, show, holds: |_| true, volatile: false, dims: |_| false };
+pub(super) const RIVAL_5: Driver = Driver { find: find_rival_5, show, holds: |_| true, again: None, blind: |_| false, dims: |_| false };
 
 const VID: u16 = 0x1038;
 /// Old mice hang when commands come faster (rivalcfg).
@@ -541,7 +548,7 @@ fn find(colls: &[HidColl], wanted: fn(Group) -> bool) -> Vec<Target> {
             _ => DeviceKind::Mouse,
         });
         let data = vec![u8::from(group == Apex(Gen::Three))];
-        found.push(Target { key, name, kind, effects: effects(group), coll: c.clone(), data, current: None });
+        found.push(Target { key, name, kind, effects: effects(group), coll: c.clone(), data, current: None, level: None });
     }
     found
 }
@@ -909,6 +916,7 @@ mod tests {
             coll: coll(pid, 0, 0xFFC0, 65, 0),
             data: vec![0],
             current: None,
+            level: None,
         };
         for pid in [0x183C, 0x1724] {
             assert_eq!(show(&target(pid), &RED, false), Shown::Yes);
@@ -916,8 +924,10 @@ mod tests {
         }
         assert!(!waits(Rival310) && !waits(Air(3)));
         assert_eq!(group_of(&target(0x183C)), Some(Rival5));
+        // Off is brightness 0 on the Apex 3, black on a mouse.
+        assert!((DRIVER.dims)(&target(0x161A)) && !(DRIVER.dims)(&target(0x1838)));
         // Only its own driver lists it, and that one is not shown again by itself.
-        assert_eq!((DRIVER.volatile, RIVAL_5.volatile), (true, false));
+        assert_eq!((DRIVER.again.is_some(), RIVAL_5.again.is_some()), (true, false));
         assert!(find_volatile(&[target(0x183C).coll]).is_empty());
     }
 
