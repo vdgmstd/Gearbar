@@ -54,11 +54,11 @@ pub(crate) enum Answer {
     No,
 }
 
-/// Lighting commands (class 0F). The reply names its own data size, which can be smaller than the
-/// one asked for. A command is sent at most twice: a write must not pile up.
-pub(crate) fn lighting(d: &HidDev, tid: u8, id: u8, size: u8, args: &[u8]) -> (Answer, Vec<u8>) {
+/// Lighting commands (class 0F, on older devices 03). The reply names its own data size, which can
+/// be smaller than the one asked for. A command is sent at most twice: a write must not pile up.
+pub(crate) fn lighting(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8, args: &[u8]) -> (Answer, Vec<u8>) {
     let _one = MAILBOX.lock().unwrap_or_else(|e| e.into_inner());
-    let report = packet(tid, 0x0F, id, size, args);
+    let report = packet(tid, cls, id, size, args);
     for _ in 0..2 {
         if !d.set_feature_strict(&report) {
             return (Answer::No, vec![]);
@@ -67,7 +67,7 @@ pub(crate) fn lighting(d: &HidDev, tid: u8, id: u8, size: u8, args: &[u8]) -> (A
             sleep_ms(wait);
             let Some(reply) = d.get_feature(0).filter(|r| r.len() >= 91) else { continue };
             let a = &reply[1..];
-            if a[1] != tid || a[6] != 0x0F || a[7] != id || a[88] != crc(a) {
+            if a[1] != tid || a[6] != cls || a[7] != id || a[88] != crc(a) {
                 continue; // another program's reply
             }
             match a[0] {
@@ -220,15 +220,18 @@ mod tests {
     fn packets_match_known_ones() {
         let battery = packet(0x1F, 0x07, 0x80, 0x02, &[]);
         assert_eq!((battery.len(), &battery[..9], battery[89]), (91, &[0, 0, 0x1F, 0, 0, 0, 2, 7, 0x80][..], 0x85));
-        for (tid, id, size, args, crc) in [
-            (0x1F, 0x80, 0x50, &[0x00][..], 0xDF),
-            (0x1F, 0x84, 0x03, &[0x00, 0x05, 0x00], 0x8D),
-            (0x1F, 0x02, 0x09, &[0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00], 0xFE),
-            (0x3F, 0x02, 0x09, &[0x00, 0x04, 0x01, 0x00, 0x00, 0x01, 0x12, 0x34, 0x56], 0x70),
-            (0x1F, 0x04, 0x03, &[0x00, 0x05, 0xFF], 0xF2),
+        for (tid, cls, id, size, args, crc) in [
+            (0x1F, 0x0F, 0x80, 0x50, &[0x00][..], 0xDF),
+            (0x1F, 0x0F, 0x84, 0x03, &[0x00, 0x05, 0x00], 0x8D),
+            (0x1F, 0x0F, 0x02, 0x09, &[0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00], 0xFE),
+            (0x3F, 0x0F, 0x02, 0x09, &[0x00, 0x04, 0x01, 0x00, 0x00, 0x01, 0x12, 0x34, 0x56], 0x70),
+            (0x1F, 0x0F, 0x04, 0x03, &[0x00, 0x05, 0xFF], 0xF2),
+            (0x3F, 0x03, 0x0A, 0x04, &[0x06, 0xFF, 0x00, 0x00], 0xF4),
+            (0xFF, 0x03, 0x83, 0x03, &[0x00, 0x05, 0x00], 0x86),
+            (0xFF, 0x03, 0x03, 0x03, &[0x00, 0x05, 0x00], 0x06),
         ] {
-            let p = packet(tid, 0x0F, id, size, args);
-            assert_eq!((p[2], p[6], p[7], p[8], &p[9..9 + args.len()], p[89]), (tid, size, 0x0F, id, args, crc));
+            let p = packet(tid, cls, id, size, args);
+            assert_eq!((p[2], p[6], p[7], p[8], &p[9..9 + args.len()], p[89]), (tid, size, cls, id, args, crc));
         }
     }
 }

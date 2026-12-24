@@ -20,7 +20,7 @@ use super::{Driver, Effect, Kind, Look, Shown, Target, key_of};
 use crate::drivers::razer::{self, Answer};
 use crate::hid::{self, HidColl, HidDev};
 
-pub(super) const DRIVER: Driver = Driver { find, show, holds, volatile: true };
+pub(super) const DRIVER: Driver = Driver { find, show, holds, volatile: true, dims: |_| true };
 
 const VID: u16 = 0x1532;
 const SAVED_NOT: u8 = 0x00;
@@ -61,7 +61,7 @@ fn ask(d: &HidDev, tid: u8, id: u8, size: u8, args: &[u8]) -> (Answer, Vec<u8>) 
     if !allowed(id, size, args) {
         return (Answer::No, vec![]);
     }
-    razer::lighting(d, tid, id, size, args)
+    razer::lighting(d, tid, 0x0F, id, size, args)
 }
 
 /// LED ids of a region list.

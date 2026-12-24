@@ -20,7 +20,7 @@ use crate::device::DeviceKind;
 use crate::hid::{self, HidColl};
 use crate::util::{guess_kind, motherboard_name, reg_get_dword, reg_set_dword};
 
-pub(super) const DRIVER: Driver = Driver { find, show, holds: |_| true, volatile: false };
+pub(super) const DRIVER: Driver = Driver { find, show, holds: |_| true, volatile: false, dims: |_| false };
 
 const ROOT: &str = "Software\\Microsoft\\Lighting";
 /// ITE, whose lighting chips sit on motherboards.

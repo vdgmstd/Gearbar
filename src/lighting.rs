@@ -15,7 +15,13 @@ use serde_json::{Value, json};
 use crate::device::{self, DeviceKind};
 use crate::hid::HidColl;
 
+mod asus;
+mod hubs;
+mod lianli;
+mod logitech;
 mod razer;
+mod smallones;
+mod steelseries;
 mod windows;
 
 /// The key of the row that changes every light at once.
@@ -119,6 +125,8 @@ pub struct Light {
     pub effects: Vec<Effect>,
     pub look: Look,
     pub note: Note,
+    /// Its own lighting is still there after switching it off and on.
+    pub own_back: bool,
 }
 
 /// Chosen looks by light.
@@ -137,6 +145,8 @@ fn edited(light: &Light, edit: Edit) -> Look {
     let mut look = light.look;
     look.on = edit != Edit::Power(false);
     match edit {
+        // Its own lighting is gone: something has to light up.
+        Edit::Power(true) if !light.look.on && look.effect == Effect::Device && !light.own_back => look.effect = Effect::Solid,
         Edit::Power(_) => return look,
         Edit::Brightness(level) => look.brightness = level.clamp(1, 100),
         Edit::Color(color) => look.color = color & 0x00FF_FFFF,
@@ -195,6 +205,7 @@ pub fn all_row(lights: &[Light]) -> Option<Light> {
             brightness: shown.iter().map(|light| light.look.brightness).max().unwrap_or(100),
         },
         note: Note::None,
+        own_back: true,
     })
 }
 
@@ -242,6 +253,7 @@ pub fn sample() -> Vec<Light> {
         effects: [Effect::Solid, Effect::Breathing, Effect::Rainbow].into_iter().chain(own.then_some(Effect::Device)).collect(),
         look,
         note: Note::None,
+        own_back: true,
     };
     let look = Look { on: true, effect: Effect::Solid, color: 0x00FF_8000, brightness: 60 };
     vec![
@@ -285,11 +297,28 @@ struct Driver {
     holds: fn(&Target) -> bool,
     /// The lights lose their look without power, and GearBar shows it again.
     volatile: bool,
+    /// Off only dims the light, so its own lighting is back when it is switched on again. Elsewhere
+    /// off paints it black, and only `Effect::Device`, if it has that, undoes it.
+    dims: fn(&Target) -> bool,
 }
 
 /// In order of preference: a device found by one is not offered to the later ones.
 /// Drivers after Windows' are for devices without a standard lamp array.
-const DRIVERS: &[Driver] = &[razer::DRIVER, windows::DRIVER];
+const DRIVERS: &[Driver] = &[
+    razer::DRIVER,
+    // Before Windows': G HUB can stand between Windows and a Logitech device.
+    logitech::DRIVER,
+    windows::DRIVER,
+    smallones::MATRIX,
+    smallones::KRAKEN,
+    smallones::DART,
+    asus::DRIVER,
+    steelseries::DRIVER,
+    steelseries::RIVAL_5,
+    hubs::DRIVER,
+    hubs::SAVING,
+    lianli::DRIVER,
+];
 
 fn find_all(colls: &[HidColl]) -> Vec<(usize, Target)> {
     let mut found: Vec<(usize, Target)> = Vec::new();
@@ -501,7 +530,7 @@ impl Worker {
         let lights = self
             .targets
             .iter()
-            .map(|(_, target)| {
+            .map(|(driver, target)| {
                 let chosen = self.chosen.get(&target.key).copied();
                 let look = match target.current {
                     // Off tells nothing about the look to come back to.
@@ -516,6 +545,7 @@ impl Worker {
                     effects: target.effects.clone(),
                     look,
                     note: self.notes.get(&target.key).copied().unwrap_or_default(),
+                    own_back: target.effects.contains(&Effect::Device) || (DRIVERS[*driver].dims)(target),
                 }
             })
             .collect();
@@ -555,6 +585,13 @@ mod tests {
         edit(&mut lights, "light:case", Edit::Power(false));
         edit(&mut lights, "light:case", Edit::Power(true));
         assert_eq!(lights[2].look, Look::UNTOUCHED);
+        // Unless off took its own lighting away.
+        lights[2].own_back = false;
+        edit(&mut lights, "light:case", Edit::Power(true));
+        assert_eq!(lights[2].look, Look::UNTOUCHED);
+        edit(&mut lights, "light:case", Edit::Power(false));
+        edit(&mut lights, "light:case", Edit::Power(true));
+        assert_eq!(lights[2].look, Look { effect: Effect::Solid, ..Look::UNTOUCHED });
     }
 
     #[test]
