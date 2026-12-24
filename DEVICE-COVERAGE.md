@@ -9,7 +9,7 @@ GearBar's device readers come in two sets: core models with a compatibility read
 | 8BitDo Ultimate 2 Wireless for PC | Ported the existing `2DC8:310B` receiver reader and packet test. |
 | ASUS ROG Harpe Ace Aim Lab Edition | Imported ROG Omni and direct USB readers. |
 | ATK X1 SE | The imported CompX reader covers the `373B:10C9` receiver. Exact X1 SE identification needs hardware confirmation. |
-| AULA F75 Max | Ported the existing `05AC:024F` / `FF60:0061` receiver reader. Charging-state validation is pending. |
+| AULA F75 Max | Read by the SONiX reader on the `05AC:024F` receiver (`FF60:0061`). Charging-state validation is pending. |
 | Hollyland LARK A2 | Status read (command `10`) on the `3547:0411` USB-C receiver's FF90 collection: level and charging of both transmitters. Live 93 % reading on hardware. Mute is the receiver's Windows microphone. |
 | HyperX Cloud Alpha Wireless | Imported legacy reader matches `03F0:098D`. |
 | HyperX Cloud Alpha 2 Wireless | Ported the existing `03F0:08BE` base station reader and packet test. |

@@ -1,7 +1,6 @@
-//! Ports of the 8BitDo, HyperX base station, and AULA F75 Max readers from the C# release.
+//! Ports of the 8BitDo and HyperX base station readers from the C# release.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{self, HidColl, HidDev};
-use crate::util::fnv1a;
 
 fn ultimate2_reply(reply: &[u8]) -> Option<(u8, bool)> {
     if reply.len() < 19 || reply[..6] != [2, 4, 4, 0, 0x21, 1] {
@@ -13,10 +12,6 @@ fn ultimate2_reply(reply: &[u8]) -> Option<(u8, bool)> {
 
 fn alpha2_reply(reply: &[u8]) -> Option<(u8, bool)> {
     (reply.len() >= 7 && reply[..2] == [0x51, 2] && reply[2] <= 100).then(|| (reply[2], reply[6] & 0x80 != 0))
-}
-
-fn aula_reply(reply: &[u8]) -> Option<(u8, bool)> {
-    (reply.len() >= 5 && reply[..3] == [0, 0x20, 1] && (1..=100).contains(&reply[4])).then(|| (reply[4], false))
 }
 
 fn ultimate2c_reply(reply: &[u8]) -> Option<(u8, bool)> {
@@ -87,22 +82,6 @@ pub fn poll(ctx: &mut PollContext) {
                 },
                 read(&channel, &[0x50, 2], 1000, alpha2_reply),
             ),
-            (0x05AC, 0x024F, 0xFF60, 0x0061, 33, 33) => {
-                let mut request = [0; 33];
-                request[1] = 0x20;
-                request[2] = 1;
-                request[32] = 0x21;
-                (
-                    DeviceStatus {
-                        key: format!("aula:f75-max:{:08x}", fnv1a(&channel.path)),
-                        name: "AULA F75 Max".into(),
-                        via: "2.4 GHz receiver".into(),
-                        kind: DeviceKind::Keyboard,
-                        ..Default::default()
-                    },
-                    read(&channel, &request, 500, aula_reply),
-                )
-            }
             _ => continue,
         };
         if let Some((percent, charging)) = sample {
@@ -127,8 +106,6 @@ mod tests {
         assert_eq!(ultimate2_reply(&pad[..18]), None);
         assert_eq!(alpha2_reply(&[0x51, 2, 27, 0, 0, 0, 0x80]), Some((27, true)));
         assert_eq!(alpha2_reply(&[0x51, 2, 101, 0, 0, 0, 0]), None);
-        assert_eq!(aula_reply(&[0, 0x20, 1, 0, 89]), Some((89, false)));
-        assert_eq!(aula_reply(&[0, 0x20, 2, 0, 89]), None);
         let mut pad = [0; 15];
         pad[0] = 1;
         pad[14] = 0x80 | 55;
