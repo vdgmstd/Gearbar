@@ -37,8 +37,8 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const AUTOMATIC: &str = "backups";
 /// The names of automatic copies, `d` for a digit: only such files are ever removed.
 const AUTOMATIC_NAME: &str = "GearBar-automatic-dddd-dd-dd-dddddd-ddd.json";
-/// How many automatic copies stay.
-const KEPT: usize = 5;
+/// How many automatic copies stay: the newest only, so updates do not pile them up.
+const KEPT: usize = 1;
 const LANGUAGES: &str = "Languages";
 
 /// Why a backup was not written or not taken.
@@ -785,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn five_automatic_copies_stay() {
+    fn only_the_newest_automatic_copy_stays() {
         let folder = Folder::filled("rotate");
         let name = |day: u32| format!("backups/GearBar-automatic-2020-01-{day:02}-120000-000.json");
         for day in 1..=7 {
@@ -804,11 +804,12 @@ mod tests {
         let copy = save_automatic(&folder.0, &settings()).unwrap();
         assert!(is_automatic(&copy) && read_file(&copy).is_ok());
         remove_old(&folder.0, &copy);
-        let left = (1..=7).filter(|day| folder.0.join(name(*day)).exists()).collect::<Vec<_>>();
-        assert_eq!(left, [4, 5, 6, 7]);
+        assert!((1..=7).all(|day| !folder.0.join(name(day)).exists()));
+        // Only GearBar's own copies go: files of the user's stay.
         assert!(copy.exists() && others.iter().all(|other| folder.0.join(other).exists()));
         // The newest one stays even when the clock was set back.
-        remove_old(&folder.0, &folder.0.join(name(4)));
-        assert!(folder.0.join(name(4)).exists() && copy.exists());
+        folder.put(&name(3), "{}");
+        remove_old(&folder.0, &folder.0.join(name(3)));
+        assert!(folder.0.join(name(3)).exists() && !copy.exists());
     }
 }
