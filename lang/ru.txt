@@ -456,3 +456,4 @@ Flies from light to light = Перелетает с устройства на у
 Follows the time of day = Меняется вместе со временем суток
 Shows the lowest battery = Показывает самый низкий заряд
 GearBar draws these while it is running = GearBar рисует их, пока запущен
+Charge level = Заряд

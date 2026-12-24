@@ -456,3 +456,4 @@ Flies from light to light = Vuela de una luz a otra
 Follows the time of day = Sigue la hora del día
 Shows the lowest battery = Muestra la batería más baja
 GearBar draws these while it is running = GearBar las dibuja mientras está abierto
+Charge level = Carga

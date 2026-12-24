@@ -456,3 +456,4 @@ Flies from light to light = Vliegt van licht naar licht
 Follows the time of day = Volgt het moment van de dag
 Shows the lowest battery = Toont de laagste batterij
 GearBar draws these while it is running = GearBar tekent deze zolang het draait
+Charge level = Lading

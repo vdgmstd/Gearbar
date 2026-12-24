@@ -2410,7 +2410,7 @@ fn effect_label(effect: Effect) -> String {
         Effect::Comet => tr("Comet"),
         Effect::Heartbeat => tr("Heartbeat"),
         Effect::Sky => tr("Sky"),
-        Effect::Battery => tr("Battery"),
+        Effect::Battery => tr("Charge level"),
     }
 }
 

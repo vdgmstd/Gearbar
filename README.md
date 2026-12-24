@@ -123,7 +123,7 @@ brightness, colours and effects. *All lights* changes every light at once. GearB
 it again after a restart, after sleep and when a device comes back; lights you never touched are left alone.
 
 *Scenes* and *Wave* are one picture over all your lights: a comet leaves the keyboard, passes the mouse and ends in the
-case. *Sky* follows the time of day, *Battery* shows the lowest battery of your devices. GearBar draws them, so they move
+case. *Sky* follows the time of day, *Charge level* shows the lowest battery of your devices. GearBar draws them, so they move
 only while it runs; when it closes, one of their colours stays. They work on Razer devices and on everything with Windows
 Dynamic Lighting. A maker's program that lights the same device, such as Razer Synapse, can interfere.
 

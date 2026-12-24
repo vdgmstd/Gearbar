@@ -13,8 +13,8 @@ matching GitHub release.
   brightness, any colour, ready colours, breathing and rainbow, for one light or all at once. The choice is
   remembered and shown again after a restart, after sleep and when a device comes back.
 - **Light scenes** GearBar draws itself, one picture over the keyboard, the mouse and the case: *Aurora*, *Campfire*,
-  *Ocean*, *Thunderstorm*, *Fireflies*, *Comet*, *Heartbeat*, *Sky* (follows the time of day) and *Battery* (shows the
-  lowest battery), plus a *Wave*. For Razer devices and Windows Dynamic Lighting; they move while GearBar runs.
+  *Ocean*, *Thunderstorm*, *Fireflies*, *Comet*, *Heartbeat*, *Sky* (follows the time of day) and *Charge level* (shows
+  the lowest battery), plus a *Wave*. For Razer devices and Windows Dynamic Lighting; they move while GearBar runs.
 - The *Lighting* section folds, like *Disconnected devices*.
 - Lighting drivers for Windows Dynamic Lighting, Razer, ASUS ROG / TUF, SteelSeries, Logitech G, NZXT, Lian Li,
   Cooler Master and HyperX. Confirmed on a Razer BlackWidow V4 Pro, a Razer Basilisk V3 Pro and a Gigabyte

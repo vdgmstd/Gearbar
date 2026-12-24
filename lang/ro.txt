@@ -460,3 +460,4 @@ Flies from light to light = Zboară de la o lumină la alta
 Follows the time of day = Urmează ora din zi
 Shows the lowest battery = Arată bateria cea mai descărcată
 GearBar draws these while it is running = GearBar le desenează cât timp rulează
+Charge level = Încărcare

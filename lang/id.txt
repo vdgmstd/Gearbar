@@ -456,3 +456,4 @@ Flies from light to light = Terbang dari lampu ke lampu
 Follows the time of day = Mengikuti waktu dalam sehari
 Shows the lowest battery = Menampilkan baterai terendah
 GearBar draws these while it is running = GearBar menggambarnya selama berjalan
+Charge level = Daya

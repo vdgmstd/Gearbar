@@ -456,3 +456,4 @@ Flies from light to light = Létá ze světla na světlo
 Follows the time of day = Řídí se denní dobou
 Shows the lowest battery = Ukazuje nejnižší stav baterie
 GearBar draws these while it is running = GearBar je kreslí, dokud běží
+Charge level = Nabití

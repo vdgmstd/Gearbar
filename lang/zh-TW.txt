@@ -456,3 +456,4 @@ Flies from light to light = 從一處燈光飛到另一處
 Follows the time of day = 隨一天中的時間變化
 Shows the lowest battery = 顯示最低的電量
 GearBar draws these while it is running = GearBar 執行時繪製這些場景
+Charge level = 電量

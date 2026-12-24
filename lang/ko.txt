@@ -456,3 +456,4 @@ Flies from light to light = 조명에서 조명으로 날아갑니다
 Follows the time of day = 시간대에 따라 바뀝니다
 Shows the lowest battery = 가장 낮은 배터리를 표시합니다
 GearBar draws these while it is running = GearBar가 실행되는 동안 표시됩니다
+Charge level = 충전량

@@ -456,3 +456,4 @@ Flies from light to light = Flyger från ljus till ljus
 Follows the time of day = Följer tiden på dygnet
 Shows the lowest battery = Visar den lägsta batterinivån
 GearBar draws these while it is running = GearBar ritar dem medan det körs
+Charge level = Laddning
