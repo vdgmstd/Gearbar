@@ -7,6 +7,24 @@ matching GitHub release.
 
 ## [Unreleased]
 
+### Fixed
+
+- Bluetooth headphones and earbuds no longer show a level Windows read days ago. Windows only gets their level over the
+  hands-free link; while the hands-free microphone is off (also GearBar's own *turn off the microphone* option) the level
+  shows "?" with *Level unknown: microphone is off*, instead of e.g. 2 % for full earbuds. Right after connecting, the
+  level from the last connection is not shown until the device reports again.
+- Fast Pair earbuds get their left and right levels again; phones that answer over Bluetooth LE no longer fall back to
+  an old hands-free level when one read fails.
+- A device that charges without reporting a level shows "?" and charging, instead of its level from before charging as
+  asleep (Razer Nari and others).
+- Devices that are off or not measured yet no longer show 0 % (Razer Barracuda X, Logitech G435 and G930, Audeze
+  Maxwell, VGN Dragonfly, evision keyboards, HID++ mice that do not know their level, 8BitDo Ultimate 2C), and Xbox
+  pads with an unknown battery no longer show 5 % with a low-battery notice.
+- Old levels are no longer shown as live: MCHOSE keyboards that stopped answering, a SteelSeries Arctis 9 that is off,
+  a Razer BlackShark V3 that does not know its level yet, the cable's charging on an evision keyboard after unplugging,
+  and a Ninjutso mouse that answers "asleep" first. A Sony PULSE 3D keeps its level while charging instead of showing
+  as asleep.
+
 ## [1.7.4] - 2026-12-24
 
 Lighting for keyboards, mice and cases, automatic updates, and a backup of everything you set up.
