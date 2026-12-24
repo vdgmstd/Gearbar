@@ -27,7 +27,7 @@ use windows::core::{PCWSTR, w};
 use gearbar::device::{self, DeviceKind, DeviceStatus, retain_missing_device};
 use gearbar::lighting::Again;
 use gearbar::{
-    i18n::{tr, trf},
+    i18n::{decimal, tr, trf},
     lighting, tray_probe, ui_fonts,
     util::wide,
 };
@@ -44,21 +44,34 @@ pub struct Notice {
     color: [u8; 3],
     title: String,
     lines: Vec<String>,
+    /// A bar under the text, filled 0.0..=1.0 (an update's download).
+    progress: Option<f32>,
+    /// What a click on the toast (not on its close glyph) does; without one a click closes it.
+    action: Option<NoticeAction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeAction {
+    /// Ask whether to install the update found, and install it.
+    InstallUpdate,
 }
 
 impl Notice {
     fn info(title: String) -> Self {
-        Self { glyph: gearbar::icons::Icon::Info.glyph(), color: crate::theme::chrome_accent_rgb(), title, lines: Vec::new() }
+        Self::plain(gearbar::icons::Icon::Info.glyph(), crate::theme::chrome_accent_rgb(), title, Vec::new())
     }
     /// A multi-line message (an error with its details) shows its first line as the title.
     fn warning(text: String) -> Self {
         let mut parts = text.lines().map(str::trim).filter(|line| !line.is_empty());
         let title = parts.next().unwrap_or_default().to_owned();
         let rest = parts.collect::<Vec<_>>().join(" ");
-        Self { glyph: gearbar::icons::Icon::Warning.glyph(), color: crate::theme::caution_rgb(), title, lines: vec![rest] }
+        Self::plain(gearbar::icons::Icon::Warning.glyph(), crate::theme::caution_rgb(), title, vec![rest])
     }
     fn with(icon: gearbar::icons::Icon, title: String, line: String) -> Self {
-        Self { glyph: icon.glyph(), color: crate::theme::chrome_accent_rgb(), title, lines: vec![line] }
+        Self::plain(icon.glyph(), crate::theme::chrome_accent_rgb(), title, vec![line])
+    }
+    fn plain(glyph: char, color: [u8; 3], title: String, lines: Vec<String>) -> Self {
+        Self { glyph, color, title, lines, progress: None, action: None }
     }
 }
 const WM_PLACEMENT: u32 = WM_APP + 1;
@@ -67,6 +80,10 @@ const WM_FLYOUT: u32 = WM_APP + 3;
 const WM_TRAYICON: u32 = WM_APP + 4;
 /// A background read finished: handle it now instead of at the next 1 s tick.
 const WM_READ_DONE: u32 = WM_APP + 5;
+/// The update being installed got further (`UPDATE_STEP`).
+const WM_UPDATE_STEP: u32 = WM_APP + 6;
+/// The toast was clicked: run its action (WPARAM: `NoticeAction` as usize).
+const WM_NOTICE_ACTION: u32 = WM_APP + 7;
 const TRAY_ICON_ID: u32 = 1;
 const DRAG_TIMER: usize = 2;
 const NOTICE_TIMER: usize = 3;
@@ -252,19 +269,69 @@ fn hold_online(observed: &mut Vec<DeviceStatus>, previous: &[DeviceStatus], plug
     }
 }
 
-/// Whether a restart would disturb nobody: no window of GearBar is open, and no game, film or
-/// presentation fills the screen.
-fn is_quiet() -> bool {
-    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME, SHQueryUserNotificationState};
-    if flyout::is_open()
-        || crate::settings_window::is_open()
-        || crate::lighting_window::is_open()
-        || chart::is_open()
-        || DRAG.with(|drag| drag.borrow().is_some())
-    {
-        return false;
+/// How often GearBar looks for a new release, and how soon it looks again after a look failed (no
+/// connection, GitHub not answering).
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const UPDATE_RETRY: Duration = Duration::from_secs(30 * 60);
+
+/// The update being installed: its version and how far it got; read by the controller on
+/// `WM_UPDATE_STEP` (the install runs on a worker thread).
+static UPDATE_STEP: Mutex<Option<(String, updater::Step)>> = Mutex::new(None);
+
+/// What a step changes in the toast: a new stage, or another percent of the download.
+fn step_shown(step: updater::Step) -> (u8, u32) {
+    match step {
+        updater::Step::Download(done, Some(total)) if total > 0 => (0, (done.min(total) * 100 / total) as u32),
+        updater::Step::Download(done, _) => (0, (done / (256 * 1024)) as u32),
+        updater::Step::Verify => (1, 0),
+        updater::Step::Install => (2, 0),
     }
-    matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_ACCEPTS_NOTIFICATIONS | QUNS_QUIET_TIME))
+}
+
+/// Records `step` and wakes the controller when the toast would show something new.
+fn report_step(controller: isize, number: &str, step: updater::Step) {
+    let changed = {
+        let mut slot = UPDATE_STEP.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = slot.as_ref().is_none_or(|(_, old)| step_shown(*old) != step_shown(step));
+        *slot = Some((number.to_owned(), step));
+        changed
+    };
+    if changed {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(controller as _)), WM_UPDATE_STEP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The toast for an update's step: a bar while downloading, then what happens next.
+fn update_notice(number: &str, step: updater::Step) -> Notice {
+    let mb = |bytes: u64| decimal(bytes as f64 / (1024.0 * 1024.0), 1);
+    let (line, progress) = match step {
+        updater::Step::Download(done, Some(total)) if total > 0 => {
+            let percent = (done.min(total) * 100 / total).to_string();
+            (trf("Downloading: {percent}% of {size} MB", &[("percent", &percent), ("size", &mb(total))]), done as f32 / total as f32)
+        }
+        updater::Step::Download(done, _) => (trf("Downloading: {size} MB", &[("size", &mb(done))]), 0.0),
+        updater::Step::Verify => (tr("Checking the download..."), 1.0),
+        updater::Step::Install => (tr("Installing. GearBar starts again in a moment."), 1.0),
+    };
+    let title = trf("Updating to GearBar {version}", &[("version", number)]);
+    Notice { progress: Some(progress.clamp(0.0, 1.0)), ..Notice::with(gearbar::icons::Icon::Download, title, line) }
+}
+
+/// Asks whether to install the update found; installs it when the user agrees.
+fn confirm_update() {
+    let Some(number) = STATE.with(|state| state.borrow().as_ref().and_then(|s| s.update.as_ref().map(|r| r.number().to_owned()))) else {
+        return;
+    };
+    let question = trf(
+        "Install GearBar {version}?\n\nGearBar saves a copy of your settings, installs the update and starts again.",
+        &[("version", &number)],
+    );
+    // STATE is free while the dialog runs its own message loop.
+    if crate::settings_window::under_dialog(|| flyout::show_confirm_dialog(&question)) {
+        start_update();
+    }
 }
 
 /// Wakes the controller as soon as a background read has a result.
@@ -276,9 +343,9 @@ fn notify_read_done(controller: isize) {
 
 enum Job {
     Report(String),
+    /// With whether the user asked for the check.
     Update(Result<Option<updater::Release>, String>, bool),
-    /// With whether the user asked for it.
-    Install(Result<bool, String>, bool),
+    Install(Result<bool, String>),
     /// The file the user chose for a backup; None: they changed their mind.
     BackupPath(Result<Option<PathBuf>, Problem>),
     BackupSaved(Result<PathBuf, Problem>),
@@ -309,6 +376,8 @@ thread_local! {
     static NOTICE_DPI: Cell<i32> = const { Cell::new(96) };
     /// The toast sits on the left of its screen (it came in from, and leaves towards, that edge).
     static NOTICE_LEFT: Cell<bool> = const { Cell::new(false) };
+    /// The user closed the toast of the update being installed: it does not come back.
+    static PROGRESS_HIDDEN: Cell<bool> = const { Cell::new(false) };
     /// Shell_NotifyIcon is present while the taskbar strip is hidden ("Show on the taskbar" off).
     static TRAY_VISIBLE: Cell<bool> = const { Cell::new(false) };
     /// Until then, measure the taskbar colour on every placement (after a theme change).
@@ -882,25 +951,23 @@ impl State {
         if self.demo || self.job.is_some() {
             return;
         }
-        self.next_update = Instant::now() + Duration::from_secs(6 * 60 * 60);
+        self.next_update = Instant::now() + UPDATE_EVERY;
         self.do_job(move || Job::Update(updater::check(), manual));
     }
 
-    /// Whether the release found is to be installed without asking.
-    fn wants_update(&self) -> bool {
-        let preferences = &self.preferences;
-        let install = preferences.update_check && preferences.update_install && !self.demo && self.job.is_none();
-        install && self.update.as_ref().is_some_and(|release| release.version != preferences.update_tried)
-    }
-
-    fn install_update(&mut self, manual: bool) {
+    /// Installs the update found, which the user agreed to; its progress shows in a toast.
+    fn install_update(&mut self) {
         let Some(release) = self.update.take() else { return };
-        if !manual {
-            self.preferences.update_tried = release.version.clone();
-            self.preferences.save();
-        }
         let preferences = self.preferences.to_json();
-        self.do_job(move || Job::Install(updater::install(&release, || backup::before_update(preferences)), manual));
+        let controller = CONTROLLER.get().0 as isize;
+        let number = release.number().to_owned();
+        PROGRESS_HIDDEN.set(false);
+        UPDATE_STEP.lock().unwrap_or_else(|e| e.into_inner()).take();
+        report_step(controller, &number, updater::Step::Download(0, None));
+        self.do_job(move || {
+            let step = |step| report_step(controller, &number, step);
+            Job::Install(updater::install(&release, || backup::before_update(preferences), &step))
+        });
     }
 
     fn finished_job(&mut self) -> Option<Job> {
@@ -941,12 +1008,12 @@ impl State {
             return None;
         }
         let light = crate::theme::is_light();
-        Some(Notice {
-            glyph: gearbar::icons::battery_glyph(lowest, false),
-            color: crate::theme::level_rgb(lowest, false, light).unwrap_or_else(crate::theme::critical_rgb),
-            title: tr("Low battery"),
+        Some(Notice::plain(
+            gearbar::icons::battery_glyph(lowest, false),
+            crate::theme::level_rgb(lowest, false, light).unwrap_or_else(crate::theme::critical_rgb),
+            tr("Low battery"),
             lines,
-        })
+        ))
     }
 }
 
@@ -1149,6 +1216,19 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 close_notice(window);
                 LRESULT(0)
             }
+            WM_UPDATE_STEP => {
+                let step = UPDATE_STEP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some((number, step)) = step {
+                    show_progress_notice(window, update_notice(&number, step));
+                }
+                LRESULT(0)
+            }
+            WM_NOTICE_ACTION => {
+                if wparam.0 == NoticeAction::InstallUpdate as usize {
+                    confirm_update();
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == DEVICE_CHANGE_TIMER => {
                 let _ = KillTimer(Some(window), DEVICE_CHANGE_TIMER);
                 STATE.with(|state| {
@@ -1202,9 +1282,6 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     let lights = state.check_lights().then(|| state.lights.clone());
                     if state.preferences.update_check && Instant::now() >= state.next_update {
                         state.check_updates(false);
-                    }
-                    if state.wants_update() && is_quiet() {
-                        state.install_update(false);
                     }
                     let warning = if changed { state.low_battery_notice() } else { None };
                     let due = (state.pending.is_none() && !state.demo)
@@ -1784,7 +1861,6 @@ fn flyout_settings_state() -> flyout::SettingsState {
             lights_open: state.preferences.lights_open,
             bt_sound_fix: state.preferences.bt_sound_fix,
             update_check: state.preferences.update_check,
-            update_install: state.preferences.update_install,
             backup: !state.demo,
         }
     })
@@ -1945,7 +2021,6 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
             (27, 0)
         }
         flyout::Action::ToggleUpdateCheck => (28, 0),
-        flyout::Action::ToggleUpdateInstall => (29, 0),
         flyout::Action::SaveBackup => (30, 0),
         flyout::Action::RestoreBackup => (31, 0),
         flyout::Action::OpenBackups => (32, 0),
@@ -2217,13 +2292,12 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                 }
             });
         }
-        28 | 29 => {
+        28 => {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let state = state.as_mut().unwrap();
                 let preferences = &mut state.preferences;
-                let on = if code == 28 { &mut preferences.update_check } else { &mut preferences.update_install };
-                *on = !*on;
+                preferences.update_check = !preferences.update_check;
                 if !state.demo {
                     state.preferences.save();
                 }
@@ -2496,6 +2570,31 @@ fn ordered_displays(names: impl IntoIterator<Item = String>) -> Vec<(String, Str
         .collect()
 }
 
+/// Whether `point` (client pixels) is on the toast's close glyph, with some room around it.
+fn on_notice_close(window: HWND, point: POINT) -> bool {
+    let s = |v: i32| strip::scaled(v, NOTICE_DPI.get());
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(window, &mut client);
+    }
+    let close_x = client.right - s(toast::PAD) - s(toast::CLOSE);
+    point.x >= close_x - s(8) && point.y <= s(toast::HEADER_TOP + toast::HEADER) + s(8)
+}
+
+/// Shows an update's progress: the running toast takes the new content (no new fade-in), or a
+/// toast comes up, unless the user closed this install's toast.
+fn show_progress_notice(owner: HWND, content: Notice) {
+    let showing = !NOTICE.get().is_invalid() && NOTICE_CONTENT.with(|c| c.borrow().as_ref().is_some_and(|n| n.progress.is_some()));
+    if showing {
+        NOTICE_CONTENT.with(|slot| *slot.borrow_mut() = Some(content));
+        unsafe {
+            let _ = InvalidateRect(Some(NOTICE.get()), None, false);
+        }
+    } else if !PROGRESS_HIDDEN.get() {
+        show_notice(owner, content, 0);
+    }
+}
+
 /// Dismiss the toast: it fades out drifting back towards its screen edge (see `anim`).
 fn close_notice(owner: HWND) {
     unsafe {
@@ -2572,6 +2671,9 @@ mod toast {
     pub const GAP: i32 = 12;
     pub const LINE: i32 = 20;
     pub const CLOSE: i32 = 12;
+    /// A progress bar under the text: its gap and thickness.
+    pub const BAR_GAP: i32 = 12;
+    pub const BAR: i32 = 4;
 }
 
 /// Paragraphs of a toast (title first) with their wrapped heights at `width` pixels, and the window
@@ -2599,7 +2701,8 @@ fn notice_layout(hdc: HDC, content: &Notice, width: i32, dpi: i32) -> (Vec<(Stri
         let _ = DeleteObject(body_font.into());
     }
     let text_h: i32 = blocks.iter().map(|block| block.2).sum();
-    let height = s(toast::BODY_TOP) + text_h.max(s(toast::SYMBOL)) + s(toast::PAD + 2);
+    let bar = if content.progress.is_some() { s(toast::BAR_GAP + toast::BAR) } else { 0 };
+    let height = s(toast::BODY_TOP) + text_h.max(s(toast::SYMBOL)) + bar + s(toast::PAD + 2);
     (blocks, height)
 }
 
@@ -2707,8 +2810,26 @@ unsafe extern "system" fn notice_proc(window: HWND, message: u32, wparam: WPARAM
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                close_notice(CONTROLLER.get());
+                let (action, progress) =
+                    NOTICE_CONTENT.with(|c| c.borrow().as_ref().map(|n| (n.action, n.progress.is_some()))).unwrap_or((None, false));
+                let point = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let on_close = on_notice_close(window, point);
+                let controller = CONTROLLER.get();
+                close_notice(controller);
+                if progress {
+                    PROGRESS_HIDDEN.set(true);
+                }
+                if let Some(action) = action.filter(|_| !on_close) {
+                    let _ = PostMessageW(Some(controller), WM_NOTICE_ACTION, WPARAM(action as usize), LPARAM(0));
+                }
                 LRESULT(0)
+            }
+            WM_SETCURSOR if NOTICE_CONTENT.with(|c| c.borrow().as_ref().is_some_and(|n| n.action.is_some())) => {
+                let mut point = POINT::default();
+                let _ = GetCursorPos(&mut point);
+                let _ = ScreenToClient(window, &mut point);
+                let _ = SetCursor(LoadCursorW(None, if on_notice_close(window, point) { IDC_ARROW } else { IDC_HAND }).ok());
+                LRESULT(1)
             }
             WM_NCACTIVATE => crate::fluent::nc_activate(window, wparam, lparam),
             WM_ERASEBKGND => LRESULT(1),
@@ -2819,6 +2940,22 @@ fn render_notice(memory: HDC, client: RECT, content: &Notice, dpi: i32) {
             let _ = DrawTextW(memory, &mut text, &mut rc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | DT_EDITCONTROL);
             y += height;
         }
+        if let Some(done) = content.progress {
+            // The track in the divider colour, the part done in the accent, like Windows' own bars.
+            let top = y.max(body_top + symbol) + s(toast::BAR_GAP);
+            let bar = s(toast::BAR);
+            let track = RECT { left: text_left, top, right: text_right, bottom: top + bar };
+            crate::fluent::fill_round(memory, track, bar, palette.divider);
+            let filled = ((text_right - text_left) as f32 * done.clamp(0.0, 1.0)).round() as i32;
+            if filled > 0 {
+                crate::fluent::fill_round(
+                    memory,
+                    RECT { right: text_left + filled.max(bar), ..track },
+                    bar,
+                    crate::theme::chrome_accent().0,
+                );
+            }
+        }
 
         let _ = DeleteObject(caption.into());
         let _ = DeleteObject(title_font.into());
@@ -2840,44 +2977,47 @@ fn complete_job(window: HWND, job: Job) {
             }
         }
         Job::Update(Ok(update), manual) => {
-            let new_version = STATE.with(|state| {
+            // Each version is announced once a run; the settings offer it the whole time.
+            let new_number = STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let state = state.as_mut().unwrap();
                 let version = update.as_ref().map(|release| release.version.clone());
-                let announce = version != state.notified_update;
-                if announce && version.is_some() {
-                    state.notified_update = version.clone();
+                let announce = version.is_some() && version != state.notified_update;
+                if announce {
+                    state.notified_update = version;
                 }
+                let number = update.as_ref().filter(|_| announce).map(|release| release.number().to_owned());
                 state.update = update;
-                version.filter(|_| announce)
+                number
             });
+            crate::settings_window::refresh_if_open(flyout_settings_state());
+            let found = STATE.with(|state| state.borrow().as_ref().unwrap().update.is_some());
             if manual {
-                let available = STATE.with(|state| state.borrow().as_ref().unwrap().update.as_ref().map(|release| release.version.clone()));
-                if let Some(version) = available {
-                    let message = format!("{} {version}", tr("Install update"));
-                    if flyout::show_confirm_dialog(&message) {
-                        start_update();
-                    }
+                if found {
+                    confirm_update();
                 } else {
                     notice(window, &tr("No newer release is available."));
                 }
-            } else if let Some(version) = new_version.filter(|_| !STATE.with(|state| state.borrow().as_ref().unwrap().wants_update())) {
-                show_notice(
-                    window,
-                    Notice::with(gearbar::icons::Icon::Download, tr("Update available"), format!("GearBar {version}")),
-                    8000,
-                );
+            } else if let Some(number) = new_number {
+                let line = trf("GearBar {version} is ready. Click to install it.", &[("version", &number)]);
+                let notice = Notice::with(gearbar::icons::Icon::Download, tr("Update available"), line);
+                show_notice(window, Notice { action: Some(NoticeAction::InstallUpdate), ..notice }, 30_000);
             }
         }
-        Job::Update(Err(error), true) => {
-            let text = trf(
-                "Could not check for updates:\n{error}\n\nNew versions are also on GitHub:\n{url}",
-                &[("error", &error), ("url", updater::PAGE)],
-            );
-            show_notice(window, Notice::warning(text), 8000);
+        Job::Update(Err(error), manual) => {
+            if manual {
+                let text = trf(
+                    "Could not check for updates:\n{error}\n\nNew versions are also on GitHub:\n{url}",
+                    &[("error", &error), ("url", updater::PAGE)],
+                );
+                show_notice(window, Notice::warning(text), 8000);
+            } else {
+                // No connection or no answer: look again soon, not in hours.
+                STATE.with(|state| state.borrow_mut().as_mut().unwrap().next_update = Instant::now() + UPDATE_RETRY);
+            }
         }
         // The successor of a program without an installer waits for this one to end.
-        Job::Install(Ok(true), _) => unsafe {
+        Job::Install(Ok(true)) => unsafe {
             let _ = DestroyWindow(window);
         },
         Job::BackupPath(Ok(Some(path))) => STATE.with(|state| {
@@ -2895,17 +3035,17 @@ fn complete_job(window: HWND, job: Job) {
         }
         Job::BackupRead(Ok(Some(backup))) => restore_backup(window, &backup),
         Job::BackupRead(Err(problem)) => restore_failed(window, &problem.text()),
-        Job::Install(Err(error), manual) => {
-            // Nothing was installed: the next check may try again.
+        Job::Install(Err(error)) => {
+            // Nothing was installed: the next check offers it again.
+            UPDATE_STEP.lock().unwrap_or_else(|e| e.into_inner()).take();
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let state = state.as_mut().unwrap();
-                state.preferences.update_tried.clear();
-                state.preferences.save();
+                state.notified_update = None;
+                state.next_update = Instant::now() + UPDATE_RETRY;
             });
-            if manual {
-                show_notice(window, Notice::warning(trf("Could not install the update:\n{error}", &[("error", &error)])), 8000);
-            }
+            crate::settings_window::refresh_if_open(flyout_settings_state());
+            show_notice(window, Notice::warning(trf("Could not install the update:\n{error}", &[("error", &error)])), 10_000);
         }
         _ => {}
     }
@@ -2976,7 +3116,7 @@ fn start_update() {
         let mut state = state.borrow_mut();
         let state = state.as_mut().unwrap();
         if state.job.is_none() && state.update.is_some() {
-            state.install_update(true);
+            state.install_update();
         }
     });
     crate::settings_window::refresh_if_open(flyout_settings_state());
@@ -3077,28 +3217,54 @@ mod render_tests {
     use super::*;
     use crate::render_test::render_to;
 
-    /// Renders a two-line toast (dark and light, 150 %); see `render_test` to look at it.
+    /// Renders toasts (dark and light, 150 %): a two-line one, an update's download with its bar
+    /// and the update's announcement; see `render_test` to look at them.
     #[test]
     fn notice_renders() {
         let dpi = 144;
-        let notice = Notice::with(
-            gearbar::icons::Icon::Check,
-            "Device report copied to clipboard.".into(),
-            "Paste it into an issue to help add your device.".into(),
-        );
-        let width = strip::scaled(toast::WIDTH, dpi);
-        let height = unsafe {
-            let memory = CreateCompatibleDC(None);
-            let (_, height) = notice_layout(memory, &notice, width, dpi);
-            let _ = DeleteDC(memory);
-            height
+        let announced = Notice {
+            action: Some(NoticeAction::InstallUpdate),
+            ..Notice::with(gearbar::icons::Icon::Download, tr("Update available"), "GearBar 1.7.6 is ready. Click to install it.".into())
         };
-        for light in [false, true] {
-            crate::theme::set_light(light);
-            render_to(&format!("toast-{}", if light { "light" } else { "dark" }), width, height, |memory, client| {
-                render_notice(memory, client, &notice, dpi);
-            });
+        let notices = [
+            (
+                "toast",
+                Notice::with(
+                    gearbar::icons::Icon::Check,
+                    "Device report copied to clipboard.".into(),
+                    "Paste it into an issue to help add your device.".into(),
+                ),
+            ),
+            ("toast-download", update_notice("1.7.6", updater::Step::Download(2_200_000, Some(5_280_021)))),
+            ("toast-update", announced),
+        ];
+        let width = strip::scaled(toast::WIDTH, dpi);
+        for (name, notice) in &notices {
+            let height = unsafe {
+                let memory = CreateCompatibleDC(None);
+                let (_, height) = notice_layout(memory, notice, width, dpi);
+                let _ = DeleteDC(memory);
+                height
+            };
+            for light in [false, true] {
+                crate::theme::set_light(light);
+                render_to(&format!("{name}-{}", if light { "light" } else { "dark" }), width, height, |memory, client| {
+                    render_notice(memory, client, notice, dpi);
+                });
+            }
         }
         crate::theme::set_light(false);
+    }
+
+    #[test]
+    fn an_update_shows_each_step_once() {
+        let mb = 1024 * 1024;
+        assert_eq!(step_shown(updater::Step::Download(mb, Some(4 * mb))), (0, 25));
+        assert_eq!(step_shown(updater::Step::Download(mb + 1, Some(4 * mb))), (0, 25));
+        assert_ne!(step_shown(updater::Step::Download(4 * mb, Some(4 * mb))), step_shown(updater::Step::Verify));
+        let notice = update_notice("1.7.6", updater::Step::Download(mb, Some(4 * mb)));
+        assert_eq!(notice.progress, Some(0.25));
+        assert!(update_notice("1.7.6", updater::Step::Install).progress.is_some());
+        assert!(notice.action.is_none());
     }
 }

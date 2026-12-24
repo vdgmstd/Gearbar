@@ -3,7 +3,6 @@
 //!
 //! In it: the settings (`preferences`), the devices set up by hand, the last readings, the list of
 //! ignored devices, the battery history, the user's language files and Windows' pointer settings.
-//! Left out is what only matters for a moment (`update_tried`).
 //!
 //! A restore checks the whole file first and refuses it for any value of the wrong kind. Unknown
 //! values are ignored. Something missing from the file stays as it is now. The battery history is a
@@ -136,10 +135,7 @@ fn readable(path: &Path) -> std::io::Result<&Path> {
 
 /// The backup of the current state as a file's contents.
 fn content(folder: &Path, settings: &Settings) -> Result<Vec<u8>, Problem> {
-    let mut preferences = settings.preferences.clone();
-    if let Some(preferences) = preferences.as_object_mut() {
-        preferences.remove("update_tried");
-    }
+    let preferences = settings.preferences.clone();
     let (devices, online) = remembered::load_file(readable(&folder.join(remembered::FILE))?);
     let profiles = setup::load_file(readable(&folder.join(setup::FILE))?);
     let mut history = Map::new();
@@ -553,7 +549,6 @@ mod tests {
         let mut preferences = Preferences::load(true);
         preferences.set_custom_name("mouse:1", "Desk mouse");
         preferences.low_battery = 25;
-        preferences.update_tried = "1.5.0".into();
         let look = gearbar::lighting::Look::UNTOUCHED;
         preferences.lights.insert("light:1".into(), look);
         Settings { preferences: preferences.to_json(), ignored: "1234:5678".into(), pointer: PointerState { speed: 7, precision: false } }
@@ -575,7 +570,7 @@ mod tests {
         assert_eq!((backup.ignored.as_deref(), backup.pointer), (Some("1234:5678"), Some(PointerState { speed: 7, precision: false })));
         let preferences = Preferences::load(true).restored(&backup.preferences).unwrap();
         assert_eq!((preferences.names["mouse:1"].as_str(), preferences.low_battery), ("Desk mouse", 25));
-        assert_eq!((preferences.lights.len(), preferences.update_tried.as_str()), (1, ""));
+        assert_eq!(preferences.lights.len(), 1);
 
         let to = Folder::new("to");
         backup.write_files(&to.0).unwrap();

@@ -204,19 +204,14 @@ fn groups(state: &SettingsState) -> Vec<Group> {
             hint: None,
         },
     ];
-    let mut updates = vec![Row {
-        label: tr("Automatically check for updates"),
-        control: Control::Toggle(state.update_check, Action::ToggleUpdateCheck),
-        hint: None,
-    }];
-    if state.update_check {
-        updates.push(Row {
-            label: tr("Install updates silently"),
-            control: Control::Toggle(state.update_install, Action::ToggleUpdateInstall),
-            hint: None,
-        });
-    }
-    system.splice(1..1, updates);
+    system.insert(
+        1,
+        Row {
+            label: tr("Automatically check for updates"),
+            control: Control::Toggle(state.update_check, Action::ToggleUpdateCheck),
+            hint: Some(tr("A new version is announced; it is installed when you agree.")),
+        },
+    );
 
     vec![
         Group { glyph: GLYPH_TASKBAR, title: tr("Taskbar"), rows: taskbar },
@@ -764,7 +759,6 @@ mod tests {
             expanded: Default::default(),
             bt_sound_fix: true,
             update_check: true,
-            update_install: true,
             backup: true,
         };
         let height = s(CAPTION) + content_height(&state);
