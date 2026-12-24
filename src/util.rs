@@ -516,20 +516,15 @@ pub fn fnv1a(s: &str) -> u32 {
 // ---- registry (HKCU) ---------------------------------------------------------------------------
 
 pub fn reg_get_string(subkey: &str, value: &str) -> Option<String> {
-    let mut buf = vec![0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(subkey),
-            &HSTRING::from(value),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
-    };
-    r.is_ok().then(|| from_wide(&buf))
+    let (k, v) = (HSTRING::from(subkey), HSTRING::from(value));
+    let mut size = 0u32;
+    unsafe {
+        // Any length: the settings are one string that grows with every renamed or hidden device.
+        RegGetValueW(HKEY_CURRENT_USER, &k, &v, RRF_RT_REG_SZ, None, None, Some(&mut size)).ok().ok()?;
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        RegGetValueW(HKEY_CURRENT_USER, &k, &v, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)).ok().ok()?;
+        Some(from_wide(&buf))
+    }
 }
 
 pub fn reg_get_dword(subkey: &str, value: &str) -> Option<u32> {
@@ -630,6 +625,18 @@ pub fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Long settings must come back whole: read as missing, they would be replaced by defaults.
+    #[test]
+    fn long_registry_strings_round_trip() {
+        let value = format!("Test-{}", std::process::id());
+        let text = "настройки ".repeat(1_000);
+        assert!(reg_set_string("Software\\GearBar", &value, &text));
+        let read = reg_get_string("Software\\GearBar", &value);
+        assert!(reg_delete_value("Software\\GearBar", &value));
+        assert_eq!(read.as_deref(), Some(text.as_str()));
+        assert_eq!(reg_get_string("Software\\GearBar", &value), None);
+    }
 
     #[test]
     fn names_say_the_kind() {
