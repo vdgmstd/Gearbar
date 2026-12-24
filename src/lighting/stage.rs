@@ -1,6 +1,6 @@
 //! Shows the effects GearBar draws (`scenes`): one thread per light, which sends picture after
 //! picture until it is told to stop.
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -32,34 +32,23 @@ const REPEAT: Duration = Duration::from_secs(2);
 /// Until a light that sleeps or fails is tried again.
 const RETRY: Duration = Duration::from_millis(1500);
 
-enum End {
-    /// The device gets its light back.
-    Leave,
-    /// Somebody else took the light over already.
-    Abandon,
-}
-
-/// How far a stream is: it has not reached the light yet, draws on it, or found it taken.
-const OPENING: u8 = 0;
-const DRAWING: u8 = 1;
-const TAKEN: u8 = 2;
-
 pub(super) struct Stream {
     /// Path of the collection it writes to.
     path: String,
     /// The look, and what its scene's clock is ahead of the real one (`scenes::Clocks`).
     look: Arc<Mutex<(Look, f64)>>,
-    state: Arc<AtomicU8>,
-    end: Sender<End>,
+    /// It ended because the user gave the light to somebody else.
+    taken: Arc<AtomicBool>,
+    end: Sender<()>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Stream {
     pub fn start(target: &Target, open: Open, look: Look, ahead: f64) -> Stream {
         let shared = Arc::new(Mutex::new((look, ahead)));
-        let state = Arc::new(AtomicU8::new(OPENING));
+        let taken = Arc::new(AtomicBool::new(false));
         let (end, ended) = mpsc::channel();
-        let (target, look, stage) = (target.clone(), shared.clone(), state.clone());
+        let (target, look, given) = (target.clone(), shared.clone(), taken.clone());
         let path = target.coll.path.clone();
         let thread = std::thread::spawn(move || {
             // One that failed is kept until there is a new one: it can still give the light back.
@@ -69,17 +58,17 @@ impl Stream {
             loop {
                 match ended.recv_timeout(wait) {
                     Err(RecvTimeoutError::Timeout) => {}
-                    Ok(End::Leave) => {
+                    Ok(()) => {
                         if let Some(mut painter) = painter {
                             painter.leave();
                         }
                         return;
                     }
-                    Ok(End::Abandon) | Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
                 let begun = Instant::now();
                 if painter.as_ref().is_some_and(|painter| painter.taken()) {
-                    stage.store(TAKEN, Ordering::Release);
+                    given.store(true, Ordering::Release);
                     return;
                 }
                 if painter.is_none() || failed {
@@ -88,7 +77,6 @@ impl Stream {
                         continue;
                     };
                     (painter, failed, last) = (Some(new), false, None);
-                    stage.store(DRAWING, Ordering::Release);
                 }
                 let Some(light) = &mut painter else { continue };
                 let (look, ahead) = *look.lock().unwrap_or_else(|e| e.into_inner());
@@ -109,7 +97,7 @@ impl Stream {
                 failed = shown == Shown::Failed;
             }
         });
-        Stream { path, look: shared, state, end, thread: Some(thread) }
+        Stream { path, look: shared, taken, end, thread: Some(thread) }
     }
 
     /// Whether it still writes to where the light is now.
@@ -121,32 +109,19 @@ impl Stream {
         *self.look.lock().unwrap_or_else(|e| e.into_inner()) = (look, ahead);
     }
 
-    /// Whether it has taken the light over: before that, the light still shows its old look.
-    pub fn drawing(&self) -> bool {
-        self.state.load(Ordering::Acquire) != OPENING
-    }
-
     /// Whether it ended because the user gave the light to somebody else.
     pub fn taken(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TAKEN
+        self.taken.load(Ordering::Acquire)
     }
 
     /// Tells it to end without waiting for it; `stop` waits.
     pub fn stop_soon(&self) {
-        let _ = self.end.send(End::Leave);
+        let _ = self.end.send(());
     }
 
     /// Ends it, and returns once the last picture is through: what comes next is shown after it.
-    pub fn stop(self) {
-        self.finish(End::Leave);
-    }
-
-    pub fn abandon(self) {
-        self.finish(End::Abandon);
-    }
-
-    fn finish(mut self, end: End) {
-        let _ = self.end.send(end);
+    pub fn stop(mut self) {
+        self.stop_soon();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -185,9 +160,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_stream_draws_changes_and_leaves() {
-        let target = Target {
+    fn target() -> Target {
+        Target {
             key: "light:x".into(),
             name: "X".into(),
             kind: Kind::Case,
@@ -196,7 +170,35 @@ mod tests {
             data: vec![],
             current: None,
             level: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_light_taken_back_ends_the_stream() {
+        struct Given;
+        impl Painter for Given {
+            fn lamps(&self) -> &[Lamp] {
+                &[]
+            }
+            fn pace(&self) -> Duration {
+                Duration::from_millis(5)
+            }
+            fn paint(&mut self, _: &[[u8; 3]], _: &Look) -> Shown {
+                Shown::Yes
+            }
+            fn taken(&self) -> bool {
+                true
+            }
+        }
+        let stream = Stream::start(&target(), |_| Some(Box::new(Given)), Look { effect: Effect::Wave, ..Look::UNTOUCHED }, 0.0);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(stream.taken() && !stream.serves(&target()));
+        stream.stop();
+    }
+
+    #[test]
+    fn a_stream_draws_changes_and_leaves() {
+        let target = target();
         let look = Look { effect: Effect::Wave, brightness: 70, ..Look::UNTOUCHED };
         let open: Open = |_| Some(Box::new(Paper([Lamp::at(0.0, 0.0), Lamp::at(1.0, 0.0)], 0)));
         let stream = Stream::start(&target, open, look, 0.0);
