@@ -7,6 +7,13 @@ matching GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- **Sony headphones and earbuds over Bluetooth** read with Sony's own protocol, the one of the Headphones Connect app:
+  each bud and the case of the WF-1000XM3 / XM4 / XM5, LinkBuds, WF-C… and WF-SP800N, and the WH-1000XM2 … XM6,
+  WH-CH720N, ULT WEAR and WI- headphones. It works with the hands-free microphone off, where Windows has no level. GearBar
+  only asks for the battery, in a short connection every few minutes, and changes nothing on the device.
+
 ### Fixed
 
 - Bluetooth headphones and earbuds no longer show a level Windows read days ago. Windows only gets their level over the

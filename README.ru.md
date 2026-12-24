@@ -220,7 +220,7 @@ GearBar читает устройства напрямую: через 2,4 ГГ�
 | 🎧 | **HyperX** | Cloud Alpha Wireless · Cloud Alpha 2 · Cloud II Wireless · Cloud II Core · Cloud III / III S Wireless · Cloud Flight |
 | 🎧 | **SteelSeries** | Семейство Arctis Nova · Arctis 1 / 7 / 9 / Pro Wireless · GameBuds |
 | 🎧 | **Corsair** | Void / Void Pro / Void Elite · HS70 / HS70 Pro · HS80 MAX · Virtuoso |
-| 🎧 | **Sony** | INZONE H5 · PULSE 3D |
+| 🎧 | **Sony** | INZONE H5 · PULSE 3D · по Bluetooth, каждый вкладыш и футляр: WF-1000XM3 / XM4 / XM5 · LinkBuds · LinkBuds S · WF-C500 / C510 / C700N / C710N · WF-SP800N; наушники WH-1000XM2 … XM6 · WH-CH720N · ULT WEAR · WI-C100 · WI-SP600N |
 | 🎧 | **Другие гарнитуры** | Audeze Maxwell / Maxwell 2 · JBL Quantum 800 · Turtle Beach Atlas Air · ROCCAT Syn Max Air · Fractal Design Scape · ASUS ROG Pelta · Jabra (Link 390) · MCHOSE V9 Pro / V9 Pro 2 / X9 · ATK Mercury M1 |
 | 🎵 | **Наушники** | Apple AirPods и Beats · Motorola Moto Buds · любые Bluetooth-наушники, передающие заряд в Windows |
 | 🖱️ | **Logitech** | HID++ мыши и клавиатуры на приёмниках Unifying, Bolt, LIGHTSPEED и Nano, по проводу или Bluetooth (например, G305, PRO X2 SUPERSTRIKE), без списка моделей · Logitech G HUB |

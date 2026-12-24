@@ -94,6 +94,7 @@ pub mod rongyuan;
 pub mod sdi;
 pub mod sinowealth;
 pub mod sonix;
+pub mod sony_headphones;
 pub mod sony_pulse3d;
 pub mod steam;
 pub mod steelseries;

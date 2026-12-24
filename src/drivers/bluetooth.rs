@@ -19,6 +19,7 @@ use super::sdi::{BT_BATTERY, BT_BATTERY_TIME, CLASS_OF_DEVICE, DevSet, IS_CONNEC
 use crate::audio_endpoints;
 use crate::ble;
 use crate::device::{DeviceKind, DeviceStatus, NoLevel, PollContext};
+use crate::drivers::sony_headphones;
 use crate::hid;
 use crate::util::{guess_kind, sleep_ms};
 
@@ -116,6 +117,31 @@ fn apply_fast_pair(s: &mut DeviceStatus, b: &ble::FastPairBattery) {
     if (b.left >= 0 || b.right >= 0) && matches!(s.kind, DeviceKind::Headset | DeviceKind::Other) {
         s.kind = DeviceKind::Earbuds;
     }
+}
+
+/// The Sony protocol service a node stands for ("BTHENUM\{956C7B26-…}_VID&…").
+fn sony_service(inst: &str) -> Option<windows::core::GUID> {
+    let id = inst.strip_prefix("BTHENUM\\{")?.get(..36)?.to_ascii_uppercase();
+    [sony_headphones::SERVICE_V2, sony_headphones::SERVICE_V1].into_iter().find(|g| format!("{g:?}").to_ascii_uppercase() == id)
+}
+
+/// What Sony headphones or earbuds reported over their own service: each bud and the case, or the
+/// one battery of headphones. Live, so it wins over Windows' level.
+fn apply_sony(s: &mut DeviceStatus, l: &sony_headphones::Levels) {
+    if l.left.is_some() || l.right.is_some() || (l.case.is_some() && l.single.is_none()) {
+        let (left, left_charging) = l.left.unwrap_or((-1, false));
+        let (right, right_charging) = l.right.unwrap_or((-1, false));
+        let buds = crate::device::Buds { left, right, left_charging, right_charging, case: l.case };
+        (s.percent, s.charging) = buds.weaker().or(l.case).unwrap_or((-1, false));
+        s.kind = DeviceKind::Earbuds;
+        s.buds = Some(buds);
+    } else if let Some((percent, charging)) = l.single {
+        (s.percent, s.charging) = (percent, charging);
+    } else {
+        return;
+    }
+    s.level_text.clear();
+    s.no_level = None;
 }
 
 struct Found {
@@ -243,6 +269,8 @@ pub fn poll(ctx: &mut PollContext) {
     let mut container_le: BTreeMap<String, u64> = BTreeMap::new();
     let mut levels: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     let mut speakers: BTreeSet<String> = BTreeSet::new();
+    // Sony headphones with their own protocol's service, by container.
+    let mut sony: BTreeMap<String, windows::core::GUID> = BTreeMap::new();
 
     // Only the classic and LE root nodes supply connection state and phone addresses.
     let [classic, le, services] = &sets;
@@ -259,6 +287,9 @@ pub fn poll(ctx: &mut PollContext) {
         }
         let cid = n.container().unwrap_or_else(|| inst.clone());
         let name = n.string(&DEVPKEY_Device_FriendlyName).or_else(|| n.string(&DEVPKEY_Device_DeviceDesc)).unwrap_or_default();
+        if let Some(service) = sony_service(inst) {
+            sony.insert(cid.clone(), service);
+        }
         if inst.starts_with("BTHENUM\\DEV_") || inst.starts_with("BTHLE\\DEV_") {
             if is_portable_speaker(&name) {
                 speakers.insert(cid.clone());
@@ -406,9 +437,17 @@ pub fn poll(ctx: &mut PollContext) {
         }
     }
 
+    // Sony headphones that went away: what they reported is from before (e.g. before charging).
+    for cid in sony.keys().filter(|cid| container_conn.get(*cid) == Some(&false)) {
+        if let Some(&addr) = container_classic.get(cid) {
+            sony_headphones::forget(addr);
+        }
+    }
+
     let (mut watching, mut waited) = (false, false);
-    // A speaker without a battery property still gets an entry (with an unknown level).
-    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).collect();
+    // A speaker without a battery property still gets an entry (with an unknown level), and Sony
+    // headphones are read over their own service.
+    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).chain(sony.keys()).collect();
     for cid in cids {
         if reported.contains(cid) {
             continue;
@@ -453,8 +492,14 @@ pub fn poll(ctx: &mut PollContext) {
             s.kind = guess_kind(&s.name);
         }
         s.kind = refine_audio(s.kind, &s.name);
+        let sony_levels = || {
+            let (&service, &addr) = sony.get(cid).zip(container_classic.get(cid))?;
+            sony_headphones::levels(addr, service, &s.name, s.kind == DeviceKind::Earbuds)
+        };
         if speakers.contains(cid) {
             s.kind = DeviceKind::Speaker; // a portable box is not a headset, even with CoD audio
+        } else if let Some(levels) = sony_levels() {
+            apply_sony(&mut s, &levels);
         } else if matches!(s.kind, DeviceKind::Headset | DeviceKind::Earbuds)
             && let Some(&addr) = container_addr.get(cid)
         {
@@ -494,6 +539,7 @@ mod tests {
     #[test]
     #[ignore]
     fn probe_bluetooth() {
+        unsafe { std::env::set_var("BH_DEBUG", "1") };
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         for _ in 0..3 {
             let start = std::time::Instant::now();
@@ -508,6 +554,42 @@ mod tests {
             println!("{} | {:?} | {}% {:?} | level_text {:?} | {:?}", s.name, s.kind, s.percent, s.no_level, s.level_text, s.key);
         }
         println!("links seen: {:?}", LINKS.lock().unwrap());
+    }
+
+    #[test]
+    fn sony_services_are_found_by_their_node() {
+        // The WF-1000XM5's node on this PC.
+        let xm5 = "BTHENUM\\{956C7B26-D49A-4BA8-B03F-B17D393CB6E2}_VID&0002054C_PID&0E63\\A&1F1713E5&0&AC800A515A88_C00000000";
+        assert_eq!(sony_service(xm5), Some(sony_headphones::SERVICE_V2));
+        assert_eq!(
+            sony_service("BTHENUM\\{96cc203e-5068-46ad-b32d-e316f5e069ba}_VID&0002054C_PID&0CD3\\X"),
+            Some(sony_headphones::SERVICE_V1)
+        );
+        assert_eq!(sony_service("BTHENUM\\{0000111E-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0E63\\X"), None);
+        assert_eq!(sony_service("BTHENUM\\DEV_AC800A515A88\\X"), None);
+    }
+
+    #[test]
+    fn sony_levels_replace_the_old_one() {
+        let old = DeviceStatus { kind: DeviceKind::Earbuds, level_text: "?".into(), no_level: Some(NoLevel::MicOff), ..Default::default() };
+        let mut s = old.clone();
+        let buds =
+            sony_headphones::Levels { left: Some((80, false)), right: Some((75, false)), case: Some((40, true)), ..Default::default() };
+        apply_sony(&mut s, &buds);
+        assert_eq!((s.percent, s.charging, s.level_text.as_str(), s.no_level), (75, false, "", None));
+        assert_eq!(s.buds.map(|b| (b.left, b.right, b.case)), Some((80, 75, Some((40, true)))));
+        // Both buds in the case: the case's level.
+        let mut s = old.clone();
+        apply_sony(&mut s, &sony_headphones::Levels { case: Some((55, false)), ..Default::default() });
+        assert_eq!(s.percent, 55);
+        // Headphones: their one battery.
+        let mut s = DeviceStatus { kind: DeviceKind::Headset, ..old.clone() };
+        apply_sony(&mut s, &sony_headphones::Levels { single: Some((60, true)), ..Default::default() });
+        assert_eq!((s.percent, s.charging, s.kind, s.buds), (60, true, DeviceKind::Headset, None));
+        // Nothing read: as it was.
+        let mut s = old.clone();
+        apply_sony(&mut s, &sony_headphones::Levels::default());
+        assert_eq!((s.percent, s.no_level), (-1, Some(NoLevel::MicOff)));
     }
 
     fn found(pct: u8, connected: bool, no_level: Option<NoLevel>) -> Found {
