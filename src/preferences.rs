@@ -96,13 +96,9 @@ pub struct Preferences {
     pub mic_blocked: BTreeSet<String>,
     /// The looks chosen for lights: most devices forget theirs without power.
     pub lights: Looks,
-    /// Look for a new release by itself. Default on.
+    /// Look for a new release by itself and announce it (it is installed when the user agrees).
+    /// Default on.
     pub update_check: bool,
-    /// Install a new release by itself. Default on.
-    pub update_install: bool,
-    /// The release last installed by itself: when that did not work out, it is only announced, not
-    /// tried again and again.
-    pub update_tried: String,
 }
 
 impl Preferences {
@@ -193,8 +189,6 @@ impl Preferences {
                 .map(|obj| obj.iter().filter_map(|(key, look)| Some((key.clone(), Look::from_json(look)?))).collect())
                 .unwrap_or_default(),
             update_check: json["update_check"].as_bool().unwrap_or(true),
-            update_install: json["update_install"].as_bool().unwrap_or(true),
-            update_tried: json["update_tried"].as_str().unwrap_or_default().to_owned(),
         }
     }
 
@@ -226,8 +220,6 @@ impl Preferences {
             "mic_blocked": self.mic_blocked,
             "lights": self.lights.iter().map(|(key, look)| (key.clone(), look.to_json())).collect::<Map<_, _>>(),
             "update_check": self.update_check,
-            "update_install": self.update_install,
-            "update_tried": self.update_tried,
         })
     }
 
@@ -252,14 +244,13 @@ impl Preferences {
                 _ => *current = value.clone(),
             }
         }
-        let mut restored = Self::from_json(&json);
+        let restored = Self::from_json(&json);
         // A number or a word that is none of the choices was read as the default.
         let read = restored.to_json();
         let single = |value: &Value| !matches!(value, Value::Array(_) | Value::Object(_) | Value::Null);
         if json.as_object()?.iter().any(|(key, value)| single(value) && read[key] != *value) {
             return None;
         }
-        restored.update_tried = self.update_tried.clone();
         Some(restored)
     }
 
@@ -545,7 +536,6 @@ mod tests {
         preferences.set_custom_icon("mouse:1", Some("xbox"));
         preferences.strip_style = crate::strip::STYLE_BOTH;
         preferences.lights.insert("light:1".into(), Look::UNTOUCHED);
-        preferences.update_tried = "1.5.0".into();
         let json = preferences.to_json();
         assert_ne!(json, defaults);
         assert_eq!(Preferences::from_json(&json).to_json(), json);
@@ -555,7 +545,6 @@ mod tests {
     fn a_backup_changes_only_what_it_mentions() {
         let mut now = Preferences::load(true);
         now.low_battery = 25;
-        now.update_tried = "1.5.0".into();
         now.set_custom_name("mouse:1", "Mine");
         now.lights.insert("light:here".into(), Look::UNTOUCHED);
         now.lights.insert("light:both".into(), Look::UNTOUCHED);
@@ -563,12 +552,12 @@ mod tests {
         let backup = json!({
             "names": { "mouse:2": "Other" },
             "lights": { "light:both": off.to_json() },
-            "update_tried": "9.9.9",
+            "update_tried": "9.9.9", // a setting of an older version
             "displays": ["1"],
             "from_the_future": 5,
         });
         let restored = now.restored(&backup).unwrap();
-        assert_eq!((restored.low_battery, restored.update_tried.as_str()), (25, "1.5.0"));
+        assert_eq!(restored.low_battery, 25);
         assert_eq!(restored.names, BTreeMap::from([("mouse:2".to_string(), "Other".to_string())]));
         assert_eq!(restored.lights, Looks::from([("light:here".into(), Look::UNTOUCHED), ("light:both".into(), off)]));
         assert!(restored.placements.is_none());

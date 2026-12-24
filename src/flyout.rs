@@ -171,8 +171,6 @@ pub enum Action {
     },
     /// Settings window → look for updates by itself on / off.
     ToggleUpdateCheck,
-    /// Settings window → install updates by itself on / off.
-    ToggleUpdateInstall,
     /// Settings window → save a backup to a file / restore one / show the automatic ones.
     SaveBackup,
     RestoreBackup,
@@ -222,7 +220,6 @@ pub struct SettingsState {
     /// "Fix Bluetooth sound quality" is on.
     pub bt_sound_fix: bool,
     pub update_check: bool,
-    pub update_install: bool,
     /// The backup buttons work: not with `--demo`, which leaves everything as it is.
     pub backup: bool,
 }
@@ -6277,7 +6274,6 @@ mod tests {
                 expanded: Default::default(),
                 bt_sound_fix: true,
                 update_check: true,
-                update_install: true,
                 backup: true,
             },
         }
