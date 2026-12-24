@@ -303,13 +303,28 @@ fn find_all(colls: &[HidColl]) -> Vec<(usize, Target)> {
             }
         }
     }
-    found.sort_by_key(|(_, target)| match target.kind {
+    sort(&mut found);
+    found
+}
+
+/// Keyboards first, then mice, other devices and the case.
+fn sort(targets: &mut [(usize, Target)]) {
+    targets.sort_by_key(|(_, target)| match target.kind {
         Kind::Device(DeviceKind::Keyboard) => 0,
         Kind::Device(DeviceKind::Mouse) => 1,
         Kind::Device(_) => 2,
         Kind::All | Kind::Case => 3,
     });
-    found
+}
+
+/// Lights seen before that did not answer now although their receiver is still plugged in: a
+/// sleeping mouse stays in the list, and is shown its look when it wakes up.
+fn asleep(before: Vec<(usize, Target)>, found: &[(usize, Target)], colls: &[HidColl]) -> Vec<(usize, Target)> {
+    let plugged = |target: &Target| colls.iter().any(|c| c.path == target.coll.path);
+    before
+        .into_iter()
+        .filter(|(driver, target)| DRIVERS[*driver].volatile && plugged(target) && !found.iter().any(|(_, t)| t.key == target.key))
+        .collect()
 }
 
 /// A light's key: by name, so that a device keeps its look on its cable, its receiver and any port.
@@ -415,17 +430,30 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
 
 impl Worker {
     fn scan(&mut self, again: bool) {
-        let before: Vec<String> = self.targets.iter().map(|(_, target)| target.key.clone()).collect();
-        self.targets = find_all(&device::all_collections());
+        let colls = device::all_collections();
+        let found = find_all(&colls);
+        let before = std::mem::replace(&mut self.targets, found);
+        let known: Vec<String> = before.iter().map(|(_, target)| target.key.clone()).collect();
+        for (_, target) in &self.targets {
+            // It answers, so it is awake.
+            if self.notes.get(&target.key) == Some(&Note::Asleep) {
+                self.notes.remove(&target.key);
+            }
+        }
         let mut looks = std::mem::take(&mut self.waiting);
         for (driver, target) in &self.targets {
             if DRIVERS[*driver].volatile
-                && (again || !before.contains(&target.key))
+                && (again || !known.contains(&target.key))
                 && let Some(look) = self.chosen.get(&target.key).filter(|look| look.shown())
             {
                 looks.insert(target.key.clone(), *look);
             }
         }
+        for (driver, target) in asleep(before, &self.targets, &colls) {
+            self.notes.insert(target.key.clone(), Note::Asleep);
+            self.targets.push((driver, target));
+        }
+        sort(&mut self.targets);
         if !looks.is_empty() {
             self.show(looks, true);
         }
@@ -601,6 +629,22 @@ mod tests {
         assert_eq!(read.found().lights[0].look, red);
         read.targets[0].1.current = Some(Look { on: false, brightness: 100, ..red });
         assert_eq!(read.found().lights[0].look, Look { on: false, ..blue });
+    }
+
+    #[test]
+    fn a_sleeping_device_stays_in_the_list() {
+        let target = |driver: usize, path: &str| {
+            let mut target = worker(None).targets.remove(0).1;
+            target.key = format!("light:{path}");
+            target.coll.path = path.into();
+            (driver, target)
+        };
+        let windows = DRIVERS.iter().position(|driver| !driver.volatile).unwrap();
+        let before = vec![target(0, "sleeps"), target(0, "unplugged"), target(0, "awake"), target(windows, "kept by Windows")];
+        let colls: Vec<HidColl> =
+            ["sleeps", "awake", "kept by Windows"].map(|path| HidColl { path: path.into(), ..HidColl::default() }).into();
+        let left = asleep(before, &[target(0, "awake")], &colls);
+        assert_eq!(left.iter().map(|(_, t)| t.key.as_str()).collect::<Vec<_>>(), ["light:sleeps"]);
     }
 
     /// Prints the lights of this PC; changes nothing.
