@@ -24,17 +24,66 @@ enum Rz {
     NoReply,
 }
 
-fn command(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8) -> (Rz, Vec<u8>) {
-    let mut rep = vec![0u8; 91]; // [0] = report id 0, then the 90-byte report
-    {
-        let r = &mut rep[1..];
-        r[1] = tid;
-        r[5] = size;
-        r[6] = cls;
-        r[7] = id;
-        let crc = r[2..88].iter().fold(0u8, |a, b| a ^ b);
-        r[88] = crc;
+/// One request at a time: a device has a single mailbox for the replies, and the battery reads and
+/// the lighting (`crate::lighting`) run on different threads.
+static MAILBOX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn crc(report: &[u8]) -> u8 {
+    report[2..88].iter().fold(0, |a, b| a ^ b)
+}
+
+/// Report id 0, then the 90-byte report.
+fn packet(tid: u8, cls: u8, id: u8, size: u8, args: &[u8]) -> Vec<u8> {
+    let mut rep = vec![0u8; 91];
+    let r = &mut rep[1..];
+    r[1] = tid;
+    r[5] = size;
+    r[6] = cls;
+    r[7] = id;
+    r[8..8 + args.len()].copy_from_slice(args);
+    r[88] = crc(r);
+    rep
+}
+
+/// How a device answered a lighting command.
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub(crate) enum Answer {
+    Ok,
+    /// Behind its receiver, but asleep or out of range.
+    Asleep,
+    No,
+}
+
+/// Lighting commands (class 0F). The reply names its own data size, which can be smaller than the
+/// one asked for. A command is sent at most twice: a write must not pile up.
+pub(crate) fn lighting(d: &HidDev, tid: u8, id: u8, size: u8, args: &[u8]) -> (Answer, Vec<u8>) {
+    let _one = MAILBOX.lock().unwrap_or_else(|e| e.into_inner());
+    let report = packet(tid, 0x0F, id, size, args);
+    for _ in 0..2 {
+        if !d.set_feature_strict(&report) {
+            return (Answer::No, vec![]);
+        }
+        for wait in [8, 8, 16, 32, 32, 64] {
+            sleep_ms(wait);
+            let Some(reply) = d.get_feature(0).filter(|r| r.len() >= 91) else { continue };
+            let a = &reply[1..];
+            if a[1] != tid || a[6] != 0x0F || a[7] != id || a[88] != crc(a) {
+                continue; // another program's reply
+            }
+            match a[0] {
+                0x02 => return (Answer::Ok, a[8..88].to_vec()),
+                0x04 => return (Answer::Asleep, vec![]),
+                0x03 | 0x05 => return (Answer::No, vec![]),
+                _ => {} // new or busy
+            }
+        }
     }
+    (Answer::No, vec![])
+}
+
+fn command(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8) -> (Rz, Vec<u8>) {
+    let _one = MAILBOX.lock().unwrap_or_else(|e| e.into_inner());
+    let rep = packet(tid, cls, id, size, &[]);
     let kb = keyboard_battery_tid(d.coll().pid) != 0;
     let mut send = true;
     for attempt in 0..8 {
@@ -51,8 +100,7 @@ fn command(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8) -> (Rz, Vec<u8>) {
         send = true;
         let Some(resp) = d.get_feature(0).filter(|r| r.len() >= 91) else { continue };
         let a = &resp[1..];
-        let crc = a[2..88].iter().fold(0u8, |x, y| x ^ y);
-        if a[1] != tid || a[2] != 0 || a[3] != 0 || a[4] != 0 || a[5] != size || a[6] != cls || a[7] != id || a[88] != crc {
+        if a[1] != tid || a[2] != 0 || a[3] != 0 || a[4] != 0 || a[5] != size || a[6] != cls || a[7] != id || a[88] != crc(a) {
             continue; // Synapse shares the mailbox
         }
         match a[0] {
@@ -68,7 +116,7 @@ fn command(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8) -> (Rz, Vec<u8>) {
     (Rz::NoReply, vec![])
 }
 
-fn clean_name(mut n: String) -> String {
+pub(crate) fn clean_name(mut n: String) -> String {
     for suf in [" Dongle", " (Wired)", " (Wireless)", " Wireless Receiver", " Receiver", " HyperSpeed Dongle"] {
         if n.len() > suf.len() && n.ends_with(suf) {
             n.truncate(n.len() - suf.len());
@@ -77,7 +125,7 @@ fn clean_name(mut n: String) -> String {
     if n.is_empty() { "Razer device".into() } else { n }
 }
 
-fn kind(colls: &[HidColl], vid: u16, pid: u16, name: &str) -> DeviceKind {
+pub(crate) fn kind(colls: &[HidColl], vid: u16, pid: u16, name: &str) -> DeviceKind {
     let n = name.to_lowercase();
     if n.contains("keyboard") || n.contains("blackwidow") || n.contains("huntsman") || n.contains("ornata") || n.contains("deathstalker") {
         return DeviceKind::Keyboard;
@@ -160,6 +208,27 @@ pub fn poll(ctx: &mut PollContext) {
                 ctx.add(DeviceStatus { hw: Some((vid, pid)), ..s }, vid, pid);
             }
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packets_match_known_ones() {
+        let battery = packet(0x1F, 0x07, 0x80, 0x02, &[]);
+        assert_eq!((battery.len(), &battery[..9], battery[89]), (91, &[0, 0, 0x1F, 0, 0, 0, 2, 7, 0x80][..], 0x85));
+        for (tid, id, size, args, crc) in [
+            (0x1F, 0x80, 0x50, &[0x00][..], 0xDF),
+            (0x1F, 0x84, 0x03, &[0x00, 0x05, 0x00], 0x8D),
+            (0x1F, 0x02, 0x09, &[0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00], 0xFE),
+            (0x3F, 0x02, 0x09, &[0x00, 0x04, 0x01, 0x00, 0x00, 0x01, 0x12, 0x34, 0x56], 0x70),
+            (0x1F, 0x04, 0x03, &[0x00, 0x05, 0xFF], 0xF2),
+        ] {
+            let p = packet(tid, 0x0F, id, size, args);
+            assert_eq!((p[2], p[6], p[7], p[8], &p[9..9 + args.len()], p[89]), (tid, size, 0x0F, id, args, crc));
         }
     }
 }

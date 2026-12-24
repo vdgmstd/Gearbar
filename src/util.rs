@@ -544,6 +544,39 @@ pub fn reg_get_dword(subkey: &str, value: &str) -> Option<u32> {
     r.is_ok().then_some(v)
 }
 
+pub fn reg_set_dword(subkey: &str, value: &str, data: u32) -> bool {
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(subkey),
+            &HSTRING::from(value),
+            windows::Win32::System::Registry::REG_DWORD.0,
+            Some((&data as *const u32).cast()),
+            4,
+        )
+        .is_ok()
+    }
+}
+
+/// The motherboard's model, as its BIOS names it.
+pub fn motherboard_name() -> Option<String> {
+    let mut buf = [0u16; 128];
+    let mut size = size_of_val(&buf) as u32;
+    let found = unsafe {
+        RegGetValueW(
+            windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+            &HSTRING::from("HARDWARE\\DESCRIPTION\\System\\BIOS"),
+            &HSTRING::from("BaseBoardProduct"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    let name = found.is_ok().then(|| from_wide(&buf).trim().to_string())?;
+    (!name.is_empty()).then_some(name)
+}
+
 pub fn reg_get_binary(subkey: &str, value: &str) -> Option<Vec<u8>> {
     let (k, v) = (HSTRING::from(subkey), HSTRING::from(value));
     let mut size = 0u32;

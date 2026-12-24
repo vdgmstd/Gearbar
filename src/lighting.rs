@@ -1,0 +1,617 @@
+//! The lights of keyboards, mice, motherboards (case fans, strips) and hubs: one simple look per
+//! light (on, effect, colour, brightness), whatever its maker.
+//!
+//! A driver finds the lights it knows without changing them and shows a look on them. Everything
+//! runs on one worker thread, and only after the user changed a light: a light never touched in
+//! GearBar is left alone. Drivers write to the device's volatile memory only, so the worker shows
+//! the chosen look again when GearBar starts, a device comes back or the PC wakes up. Windows
+//! keeps the look of its own ("Dynamic Lighting") lights itself.
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::device::{self, DeviceKind};
+use crate::hid::HidColl;
+
+mod razer;
+mod windows;
+
+/// The key of the row that changes every light at once.
+pub const ALL: &str = "light:*";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Solid,
+    Breathing,
+    Rainbow,
+    /// The device's own lighting (or its maker's program): GearBar shows nothing on it.
+    Device,
+}
+
+impl Effect {
+    const NAMES: [(Effect, &str); 4] =
+        [(Effect::Solid, "solid"), (Effect::Breathing, "breathing"), (Effect::Rainbow, "rainbow"), (Effect::Device, "device")];
+
+    pub fn has_color(self) -> bool {
+        matches!(self, Effect::Solid | Effect::Breathing)
+    }
+}
+
+/// What a light shows. `effect`, `color` and `brightness` are kept while it is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub on: bool,
+    pub effect: Effect,
+    /// 0x00BBGGRR, like the rest of the program.
+    pub color: u32,
+    /// Percent, 1-100.
+    pub brightness: u8,
+}
+
+impl Look {
+    /// A light not changed in GearBar yet.
+    pub const UNTOUCHED: Look = Look { on: true, effect: Effect::Device, color: 0x00FF_FFFF, brightness: 100 };
+
+    /// Whether GearBar shows something: also "off" is its doing.
+    fn shown(&self) -> bool {
+        !self.on || self.effect != Effect::Device
+    }
+
+    pub fn rgb(&self) -> [u8; 3] {
+        [self.color as u8, (self.color >> 8) as u8, (self.color >> 16) as u8]
+    }
+
+    /// The colour with the brightness worked in (black while off), for devices without a
+    /// brightness of their own.
+    pub fn dimmed(&self) -> [u8; 3] {
+        let level = if self.on { u32::from(self.brightness) } else { 0 };
+        self.rgb().map(|c| ((u32::from(c) * level + 50) / 100) as u8)
+    }
+
+    /// The brightness as 0-`max` (0 while off, at least 1 while on).
+    pub fn level(&self, max: u8) -> u8 {
+        if self.on { ((u32::from(self.brightness) * u32::from(max) + 50) / 100).max(1) as u8 } else { 0 }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let effect = Effect::NAMES.iter().find(|(e, _)| *e == self.effect).map_or("solid", |(_, name)| *name);
+        json!({ "on": self.on, "effect": effect, "color": self.color, "brightness": self.brightness })
+    }
+
+    pub fn from_json(value: &Value) -> Option<Look> {
+        let effect = value["effect"].as_str()?;
+        Some(Look {
+            on: value["on"].as_bool()?,
+            effect: Effect::NAMES.iter().find(|(_, name)| *name == effect)?.0,
+            color: value["color"].as_u64()? as u32 & 0x00FF_FFFF,
+            brightness: value["brightness"].as_u64()?.clamp(1, 100) as u8,
+        })
+    }
+}
+
+/// Something to say about a light instead of its look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Note {
+    #[default]
+    None,
+    /// The device sleeps: the look is shown when it wakes up.
+    Asleep,
+    /// Another program (its maker's) painted over the look.
+    Overridden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    All,
+    Device(DeviceKind),
+    /// Motherboards, fan and strip hubs.
+    Case,
+}
+
+/// A light as the flyout shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Light {
+    pub key: String,
+    pub name: String,
+    pub kind: Kind,
+    pub effects: Vec<Effect>,
+    pub look: Look,
+    pub note: Note,
+}
+
+/// Chosen looks by light.
+pub type Looks = BTreeMap<String, Look>;
+
+/// One change made by the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    Power(bool),
+    Brightness(u8),
+    Color(u32),
+    Effect(Effect),
+}
+
+fn edited(light: &Light, edit: Edit) -> Look {
+    let mut look = light.look;
+    look.on = edit != Edit::Power(false);
+    match edit {
+        Edit::Power(_) => return look,
+        Edit::Brightness(level) => look.brightness = level.clamp(1, 100),
+        Edit::Color(color) => look.color = color & 0x00FF_FFFF,
+        Edit::Effect(effect) if light.effects.contains(&effect) => look.effect = effect,
+        Edit::Effect(_) => return light.look,
+    }
+    // A brightness or colour picked for a light that shows its own lighting takes it over.
+    let shows_it = match edit {
+        Edit::Color(_) => look.effect.has_color(),
+        Edit::Brightness(_) => look.effect != Effect::Device,
+        _ => true,
+    };
+    if !shows_it {
+        look.effect = Effect::Solid;
+    }
+    look
+}
+
+/// Applies `edit` to the light `key` (`ALL`: to every light) and returns the looks to show.
+pub fn edit(lights: &mut [Light], key: &str, edit: Edit) -> Looks {
+    let mut looks = Looks::new();
+    for light in lights.iter_mut().filter(|light| key == ALL || light.key == key) {
+        let look = edited(light, edit);
+        // The same effect again still counts: another program may have changed the light.
+        if look != light.look || matches!(edit, Edit::Effect(effect) if light.effects.contains(&effect)) {
+            light.look = look;
+            light.note = Note::None;
+            looks.insert(light.key.clone(), look);
+        }
+    }
+    looks
+}
+
+/// The row that changes every light, from two lights on.
+pub fn all_row(lights: &[Light]) -> Option<Light> {
+    if lights.len() < 2 {
+        return None;
+    }
+    let lit: Vec<&Light> = lights.iter().filter(|light| light.look.on).collect();
+    let shown = if lit.is_empty() { lights.iter().collect() } else { lit.clone() };
+    let first = shown[0].look;
+    let same = |same: &dyn Fn(&Look) -> bool| shown.iter().all(|light| same(&light.look));
+    Some(Light {
+        key: ALL.into(),
+        name: String::new(),
+        kind: Kind::All,
+        effects: [Effect::Solid, Effect::Breathing, Effect::Rainbow]
+            .into_iter()
+            .filter(|effect| lights.iter().any(|light| light.effects.contains(effect)))
+            .collect(),
+        look: Look {
+            on: !lit.is_empty(),
+            // Mixed effects mark none of the buttons.
+            effect: if same(&|look| look.effect == first.effect) { first.effect } else { Effect::Device },
+            color: if same(&|look| look.color == first.color) { first.color } else { Look::UNTOUCHED.color },
+            brightness: shown.iter().map(|light| light.look.brightness).max().unwrap_or(100),
+        },
+        note: Note::None,
+    })
+}
+
+/// The pure colour at `hue` (0-359).
+pub fn hue_color(hue: u16) -> u32 {
+    let h = u32::from(hue % 360);
+    let ramp = |x: u32| (x * 255 + 30) / 60;
+    let (up, down) = (ramp(h % 60), ramp(60 - h % 60));
+    let (r, g, b) = match h / 60 {
+        0 => (255, up, 0),
+        1 => (down, 255, 0),
+        2 => (0, 255, up),
+        3 => (0, down, 255),
+        4 => (up, 0, 255),
+        _ => (255, 0, down),
+    };
+    r | g << 8 | b << 16
+}
+
+/// The hue of a colour; None for greys.
+pub fn color_hue(color: u32) -> Option<u16> {
+    let [r, g, b] = [color & 0xFF, color >> 8 & 0xFF, color >> 16 & 0xFF].map(|c| c as i32);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let span = max - min;
+    if span == 0 {
+        return None;
+    }
+    let part = |a: i32, b: i32| ((a - b) as f32 * 60.0 / span as f32).round() as i32;
+    let hue = if max == r {
+        part(g, b)
+    } else if max == g {
+        120 + part(b, r)
+    } else {
+        240 + part(r, g)
+    };
+    Some(hue.rem_euclid(360) as u16)
+}
+
+/// Lights for `--demo` and the tests.
+pub fn sample() -> Vec<Light> {
+    let light = |key: &str, name: &str, kind, look, own: bool| Light {
+        key: key.into(),
+        name: name.into(),
+        kind,
+        effects: [Effect::Solid, Effect::Breathing, Effect::Rainbow].into_iter().chain(own.then_some(Effect::Device)).collect(),
+        look,
+        note: Note::None,
+    };
+    let look = Look { on: true, effect: Effect::Solid, color: 0x00FF_8000, brightness: 60 };
+    vec![
+        light("light:keyboard", "Razer BlackWidow V4 Pro", Kind::Device(DeviceKind::Keyboard), look, false),
+        light("light:mouse", "Razer Basilisk V3 Pro", Kind::Device(DeviceKind::Mouse), look, false),
+        light("light:case", "B850M EAGLE WIFI7", Kind::Case, Look { effect: Effect::Rainbow, brightness: 80, ..look }, true),
+    ]
+}
+
+// ---- drivers -----------------------------------------------------------------------------------
+
+/// A light a driver found, with what the driver needs to reach it.
+#[derive(Clone, Debug)]
+struct Target {
+    key: String,
+    name: String,
+    kind: Kind,
+    effects: Vec<Effect>,
+    /// The collection to write to.
+    coll: HidColl,
+    /// The driver's own: transaction id, LED ids, ...
+    data: Vec<u8>,
+    /// What the light shows now, where that can be read; None: the look GearBar chose last.
+    current: Option<Look>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Yes,
+    /// Behind its receiver but not answering.
+    Asleep,
+    Failed,
+}
+
+struct Driver {
+    /// The lights among the plugged-in collections. Only reads.
+    find: fn(&[HidColl]) -> Vec<Target>,
+    /// Shows a look. `settled` is false while a slider is still being dragged.
+    show: fn(&Target, &Look, settled: bool) -> Shown,
+    /// Whether the light still shows what `show` put there; drivers that cannot tell say yes.
+    holds: fn(&Target) -> bool,
+    /// The lights lose their look without power, and GearBar shows it again.
+    volatile: bool,
+}
+
+/// In order of preference: a device found by one is not offered to the later ones.
+/// Drivers after Windows' are for devices without a standard lamp array.
+const DRIVERS: &[Driver] = &[razer::DRIVER, windows::DRIVER];
+
+fn find_all(colls: &[HidColl]) -> Vec<(usize, Target)> {
+    let mut found: Vec<(usize, Target)> = Vec::new();
+    for (index, driver) in DRIVERS.iter().enumerate() {
+        let free: Vec<HidColl> =
+            colls.iter().filter(|c| !found.iter().any(|(_, t)| (t.coll.vid, t.coll.pid) == (c.vid, c.pid))).cloned().collect();
+        for target in (driver.find)(&free) {
+            // A cable and a receiver of one device: one light.
+            if !found.iter().any(|(_, t)| t.key == target.key) {
+                found.push((index, target));
+            }
+        }
+    }
+    found.sort_by_key(|(_, target)| match target.kind {
+        Kind::Device(DeviceKind::Keyboard) => 0,
+        Kind::Device(DeviceKind::Mouse) => 1,
+        Kind::Device(_) => 2,
+        Kind::All | Kind::Case => 3,
+    });
+    found
+}
+
+/// A light's key: by name, so that a device keeps its look on its cable, its receiver and any port.
+fn key_of(vid: u16, name: &str) -> String {
+    format!("light:{vid:04X}:{}", name.to_lowercase())
+}
+
+// ---- worker ------------------------------------------------------------------------------------
+
+pub enum Command {
+    /// Look for lights; with `again`, also show the chosen looks once more (after a sleep).
+    Scan {
+        again: bool,
+    },
+    Show {
+        seq: u32,
+        looks: Looks,
+        settled: bool,
+    },
+}
+
+/// The lights found, as of the change `seq`.
+pub struct Found {
+    pub seq: u32,
+    pub lights: Vec<Light>,
+}
+
+/// How long after a change to look whether another program painted over it.
+const CHECK_AFTER: Duration = Duration::from_secs(4);
+/// Between two steps of a dragged slider: Windows and slow devices miss faster ones.
+const STEP: Duration = Duration::from_millis(80);
+
+struct Worker {
+    chosen: Looks,
+    targets: Vec<(usize, Target)>,
+    notes: BTreeMap<String, Note>,
+    /// Looks still to show on a device that slept.
+    waiting: Looks,
+    seq: u32,
+}
+
+/// Starts the worker with the looks chosen earlier; `notify` runs on it after each result.
+pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Found>) {
+    let (commands, receive) = mpsc::channel();
+    let (send, results) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut worker = Worker { chosen, targets: Vec::new(), notes: BTreeMap::new(), waiting: Looks::new(), seq: 0 };
+        let mut check = false;
+        loop {
+            let first = if check {
+                match receive.recv_timeout(CHECK_AFTER) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                match receive.recv() {
+                    Ok(command) => Some(command),
+                    Err(_) => return,
+                }
+            };
+            let Some(first) = first else {
+                check = false;
+                if worker.check() {
+                    if send.send(worker.found()).is_err() {
+                        return;
+                    }
+                    notify();
+                }
+                continue;
+            };
+            // Everything that queued up meanwhile: the newest look of each light counts.
+            let (mut scan, mut again, mut looks, mut settled) = (false, false, Looks::new(), false);
+            for command in std::iter::once(first).chain(std::iter::from_fn(|| receive.try_recv().ok())) {
+                match command {
+                    Command::Scan { again: a } => (scan, again) = (true, again | a),
+                    Command::Show { seq, looks: l, settled: s } => {
+                        worker.seq = seq;
+                        looks.extend(l);
+                        settled |= s;
+                    }
+                }
+            }
+            if scan {
+                worker.scan(again);
+            }
+            if !looks.is_empty() {
+                worker.show(looks, settled);
+                check |= settled;
+            }
+            if scan || settled {
+                if send.send(worker.found()).is_err() {
+                    return;
+                }
+                notify();
+            } else {
+                std::thread::sleep(STEP);
+            }
+        }
+    });
+    (commands, results)
+}
+
+impl Worker {
+    fn scan(&mut self, again: bool) {
+        let before: Vec<String> = self.targets.iter().map(|(_, target)| target.key.clone()).collect();
+        self.targets = find_all(&device::all_collections());
+        let mut looks = std::mem::take(&mut self.waiting);
+        for (driver, target) in &self.targets {
+            if DRIVERS[*driver].volatile
+                && (again || !before.contains(&target.key))
+                && let Some(look) = self.chosen.get(&target.key).filter(|look| look.shown())
+            {
+                looks.insert(target.key.clone(), *look);
+            }
+        }
+        if !looks.is_empty() {
+            self.show(looks, true);
+        }
+    }
+
+    fn show(&mut self, looks: Looks, settled: bool) {
+        for (key, look) in looks {
+            self.chosen.insert(key.clone(), look);
+            let Some((driver, target)) = self.targets.iter_mut().find(|(_, target)| target.key == key) else {
+                self.waiting.insert(key, look);
+                continue;
+            };
+            let note = match (DRIVERS[*driver].show)(target, &look, settled) {
+                Shown::Asleep => {
+                    self.waiting.insert(key.clone(), look);
+                    Note::Asleep
+                }
+                Shown::Yes | Shown::Failed => {
+                    self.waiting.remove(&key);
+                    Note::None
+                }
+            };
+            if target.current.is_some() {
+                target.current = Some(look);
+            }
+            self.notes.insert(key, note);
+        }
+    }
+
+    /// Notes the lights another program painted over; true when a note changed.
+    fn check(&mut self) -> bool {
+        let mut changed = false;
+        for (driver, target) in &self.targets {
+            let chosen = self.chosen.get(&target.key).is_some_and(|look| look.on && look.shown());
+            let note = self.notes.entry(target.key.clone()).or_default();
+            if chosen && *note != Note::Asleep && !(DRIVERS[*driver].holds)(target) && *note != Note::Overridden {
+                *note = Note::Overridden;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn found(&self) -> Found {
+        let lights = self
+            .targets
+            .iter()
+            .map(|(_, target)| {
+                let chosen = self.chosen.get(&target.key).copied();
+                let look = match target.current {
+                    // Off tells nothing about the look to come back to.
+                    Some(now) if !now.on => Look { on: false, ..chosen.unwrap_or(now) },
+                    Some(now) => now,
+                    None => chosen.unwrap_or(Look::UNTOUCHED),
+                };
+                Light {
+                    key: target.key.clone(),
+                    name: target.name.clone(),
+                    kind: target.kind,
+                    effects: target.effects.clone(),
+                    look,
+                    note: self.notes.get(&target.key).copied().unwrap_or_default(),
+                }
+            })
+            .collect();
+        Found { seq: self.seq, lights }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_light_is_edited() {
+        let mut lights = sample();
+        let looks = edit(&mut lights, "light:mouse", Edit::Brightness(25));
+        assert_eq!(looks.len(), 1);
+        assert_eq!((lights[1].look.brightness, lights[0].look.brightness), (25, 60));
+        // A colour ends the rainbow; an effect the light does not have changes nothing.
+        edit(&mut lights, "light:case", Edit::Color(0x0000_00FF));
+        assert_eq!((lights[2].look.effect, lights[2].look.color), (Effect::Solid, 0x0000_00FF));
+        assert!(edit(&mut lights, "light:mouse", Edit::Effect(Effect::Device)).is_empty());
+        // Off keeps the look, and any other change switches on again.
+        edit(&mut lights, "light:case", Edit::Power(false));
+        assert_eq!(lights[2].look, Look { on: false, effect: Effect::Solid, color: 0x0000_00FF, brightness: 80 });
+        edit(&mut lights, "light:case", Edit::Brightness(0));
+        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 1 });
+    }
+
+    #[test]
+    fn brightness_takes_an_untouched_light_over() {
+        let mut lights = sample();
+        lights[2].look = Look::UNTOUCHED;
+        edit(&mut lights, "light:case", Edit::Brightness(40));
+        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x00FF_FFFF, brightness: 40 });
+        // But switching it off and on does not.
+        lights[2].look = Look::UNTOUCHED;
+        edit(&mut lights, "light:case", Edit::Power(false));
+        edit(&mut lights, "light:case", Edit::Power(true));
+        assert_eq!(lights[2].look, Look::UNTOUCHED);
+    }
+
+    #[test]
+    fn all_lights_at_once() {
+        let mut lights = sample();
+        assert_eq!(all_row(&lights[..1]), None);
+        let row = all_row(&lights).unwrap();
+        // Mixed effects show none; the brightest counts.
+        assert_eq!((row.look.on, row.look.effect, row.look.brightness), (true, Effect::Device, 80));
+        assert_eq!(edit(&mut lights, ALL, Edit::Effect(Effect::Solid)).len(), 3);
+        assert_eq!(all_row(&lights).unwrap().look.effect, Effect::Solid);
+        assert_eq!(edit(&mut lights, ALL, Edit::Power(false)).len(), 3);
+        assert!(!all_row(&lights).unwrap().look.on);
+        edit(&mut lights, "light:mouse", Edit::Power(true));
+        assert!(all_row(&lights).unwrap().look.on);
+    }
+
+    #[test]
+    fn looks_round_trip_through_the_settings() {
+        for (effect, _) in Effect::NAMES {
+            let look = Look { on: false, effect, color: 0x0012_3456, brightness: 7 };
+            assert_eq!(Look::from_json(&look.to_json()), Some(look));
+        }
+        assert_eq!(Look::from_json(&json!({ "on": true })), None);
+        assert_eq!(Look::from_json(&json!({ "on": true, "effect": "later", "color": 0, "brightness": 1 })), None);
+    }
+
+    #[test]
+    fn levels_and_dimmed_colours() {
+        let look = Look { on: true, effect: Effect::Solid, color: 0x0000_80FF, brightness: 50 };
+        assert_eq!(look.rgb(), [0xFF, 0x80, 0x00]);
+        assert_eq!(look.dimmed(), [0x80, 0x40, 0x00]);
+        assert_eq!((look.level(255), Look { brightness: 100, ..look }.level(255), Look { brightness: 1, ..look }.level(4)), (128, 255, 1));
+        let off = Look { on: false, ..look };
+        assert_eq!((off.level(255), off.dimmed()), (0, [0; 3]));
+    }
+
+    #[test]
+    fn hues_map_both_ways() {
+        assert_eq!([0, 60, 120, 180, 240, 300].map(hue_color), [0xFF, 0xFFFF, 0xFF00, 0xFF_FF00, 0xFF_0000, 0xFF_00FF]);
+        for hue in 0..360 {
+            assert_eq!(color_hue(hue_color(hue)), Some(hue));
+        }
+        assert_eq!((color_hue(0), color_hue(0x00FF_FFFF)), (None, None));
+    }
+
+    fn worker(current: Option<Look>) -> Worker {
+        let coll = HidColl::default();
+        let target = Target {
+            key: "light:test".into(),
+            name: "Test".into(),
+            kind: Kind::Case,
+            effects: vec![Effect::Solid],
+            coll,
+            data: Vec::new(),
+            current,
+        };
+        Worker { chosen: Looks::new(), targets: vec![(0, target)], notes: BTreeMap::new(), waiting: Looks::new(), seq: 3 }
+    }
+
+    #[test]
+    fn found_lights_show_what_is_known() {
+        let blue = Look { on: true, effect: Effect::Solid, color: 0x00FF_0000, brightness: 30 };
+        assert_eq!(worker(None).found().lights[0].look, Look::UNTOUCHED);
+        let mut chosen = worker(None);
+        chosen.chosen.insert("light:test".into(), blue);
+        assert_eq!((chosen.found().seq, chosen.found().lights[0].look), (3, blue));
+        // Read from Windows: that counts, but "off" keeps the look chosen before.
+        let red = Look { color: 0x0000_00FF, ..blue };
+        let mut read = worker(Some(red));
+        read.chosen.insert("light:test".into(), blue);
+        assert_eq!(read.found().lights[0].look, red);
+        read.targets[0].1.current = Some(Look { on: false, brightness: 100, ..red });
+        assert_eq!(read.found().lights[0].look, Look { on: false, ..blue });
+    }
+
+    /// Prints the lights of this PC; changes nothing.
+    #[test]
+    #[ignore]
+    fn probe_lights() {
+        for (driver, target) in find_all(&device::all_collections()) {
+            println!(
+                "driver {driver}: {} | {} | {:?} | {:?} | {:02X?} | {:?}",
+                target.key, target.name, target.kind, target.effects, target.data, target.current
+            );
+        }
+    }
+}

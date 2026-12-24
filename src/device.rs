@@ -361,6 +361,11 @@ fn hid_collections(rescan: bool) -> Vec<HidColl> {
     colls
 }
 
+/// Every collection plugged in now (from the cache while nothing changed), for `crate::lighting`.
+pub fn all_collections() -> Vec<HidColl> {
+    hid_collections(false).into_iter().filter(|c| !is_ignored(c.vid, c.pid)).collect()
+}
+
 /// Collections of one (vid, pid) straight from the cache, ignoring the NEVER_TOUCH filter - for
 /// the driver that owns such a device; nothing else in the chain ever sees them.
 pub fn colls_of(vid: u16, pid: u16) -> Vec<HidColl> {

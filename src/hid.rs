@@ -337,6 +337,17 @@ impl HidDev {
         unsafe { HidD_SetFeature(self.h, buf.as_ptr() as *const c_void, buf.len() as u32) }
     }
 
+    /// `write`, but data longer than the collection's output reports is refused, not cut: for
+    /// settings and lighting, where a cut packet could mean something else.
+    pub fn write_strict(&self, data: &[u8], timeout_ms: u32) -> bool {
+        data.len() <= self.c.out_len() as usize && self.write_timeout(data, timeout_ms)
+    }
+
+    /// `set_feature`, but data longer than the collection's feature reports is refused, not cut.
+    pub fn set_feature_strict(&self, data: &[u8]) -> bool {
+        data.len() <= self.c.feat_len() as usize && self.set_feature(data)
+    }
+
     /// Sends exactly `data.len()` bytes. A collection can publish feature reports of several
     /// sizes: `feat_len()` is the largest of them, but HidD_SetFeature expects the size of the
     /// report named by `data[0]`, so padding to the largest can be refused.
