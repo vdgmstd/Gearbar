@@ -513,6 +513,7 @@ pub fn close() {
     if !hwnd.is_invalid() {
         destroy_edit(false);
         ROW_DRAG.with(|d| *d.borrow_mut() = None);
+        SLIDER_DRAG.set(None);
         INSERT_Y.set(-1);
         close_settings_panel();
         unsafe {
@@ -3380,8 +3381,9 @@ fn close_if_clicked_outside() {
         if modal_keep_open() {
             return;
         }
-        // Never dismiss mid-reorder — cursor often leaves the card while dragging.
-        if dragging_row() {
+        // Never dismiss mid-drag — the cursor often leaves the card while reordering a row or
+        // pulling a slider to its end.
+        if dragging_row() || SLIDER_DRAG.get().is_some() {
             return;
         }
         if editing() {
@@ -4405,7 +4407,12 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                     TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut track);
                 if let Some(track) = SLIDER_DRAG.get() {
-                    slide_speed(window, point.x, track, false);
+                    // The release can be lost to another window: end the drag here then.
+                    let held = wparam.0 & 0x0001 != 0; // MK_LBUTTON
+                    if !held {
+                        SLIDER_DRAG.set(None);
+                    }
+                    slide_speed(window, point.x, track, !held);
                     crate::tooltip::hide();
                 } else if ROW_DRAG.with(|d| d.borrow().is_some()) {
                     let _ = update_row_drag(window, point);
