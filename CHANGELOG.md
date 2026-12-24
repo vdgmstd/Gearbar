@@ -7,6 +7,10 @@ matching GitHub release.
 
 ## [Unreleased]
 
+## [1.7.6] - 2026-12-24
+
+Updates ask first and show their progress.
+
 ### Changed
 
 - **Updates ask first.** A new version is announced in a notification; click it and confirm, and only then GearBar
@@ -124,7 +128,8 @@ First public release of GearBar on GitHub: wireless device batteries right on th
 - README in English and Russian with screenshots and the device coverage table.
 - GPL-3.0-or-later `LICENSE` and a `NOTICE` crediting the author and the protocol references.
 
-[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.5...develop
+[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.6...develop
+[1.7.6]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.6
 [1.7.5]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.5
 [1.7.4]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.4
 [1.4.7]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.4.7
