@@ -136,9 +136,21 @@ it again after a restart, after sleep and when a device comes back; lights you n
 | **Appearance** | Light / dark mode · language (*Automatic* follows Windows) |
 | **Notifications** | Low-battery threshold: 5 / 10 / 15 / 20 / 25 % |
 | **Bluetooth** | *Fix Bluetooth sound quality* |
+| **Backup** | Save a copy · restore from a copy · folder with the automatic copies |
 | **System** | Start with Windows · updates (check by itself, install by itself, check now) · *Copy device report* · exit |
 
 <br clear="right">
+
+### Backup and restore
+
+*Settings → Backup → Save a copy* writes one JSON file with your devices (names, icons, order, lighting, devices added by
+hand, last levels), all settings, the battery history, your own language files and Windows' pointer speed and precision.
+
+*Restore from a copy* checks the file, asks, and puts it in place without a restart, also on another PC. Lights the copy
+does not mention stay as they are, and its battery history is added to the one already there. The copy holds the names of
+your devices and monitors in plain text.
+
+Before a restore and before an update GearBar saves a copy by itself and keeps the last five; *Open folder* shows them.
 
 ### Adding an unknown device
 
@@ -176,9 +188,9 @@ Pull requests with new languages are welcome.
 
 ### Where data is stored
 
-Everything stays on your PC: battery history, last readings and your language files in `%LOCALAPPDATA%\GearBar`, settings
-in the registry under `HKEY_CURRENT_USER\Software\GearBar`. Uninstalling from *Settings → Apps* removes the program;
-delete that folder and that key to remove the data too.
+Everything stays on your PC: battery history, last readings, devices added by hand, your language files and the automatic
+copies (`backups`) in `%LOCALAPPDATA%\GearBar`, settings in the registry under `HKEY_CURRENT_USER\Software\GearBar`.
+Uninstalling from *Settings → Apps* removes the program; delete that folder and that key to remove the data too.
 
 ## Device coverage
 

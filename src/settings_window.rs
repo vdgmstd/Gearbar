@@ -8,7 +8,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, S
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -45,12 +45,14 @@ const GLYPH_APPEARANCE: char = '\u{E790}';
 const GLYPH_NOTIFICATIONS: char = '\u{EA8F}';
 const GLYPH_SYSTEM: char = '\u{E770}';
 const GLYPH_BLUETOOTH: char = '\u{E702}';
+const GLYPH_BACKUP: char = '\u{E777}';
 /// A row with a hint: padding above and below, the label's line, then the hint's lines.
 const HINT_PAD: i32 = 12;
 const LABEL_LINE: i32 = 20;
 const HINT_GAP: i32 = 4;
-/// Room kept on the right of a hint for the row's switch.
+/// Room kept on the right of a hint: for the row's switch, and beside a button.
 const HINT_CONTROL: i32 = 80;
+const HINT_BUTTON_GAP: i32 = 24;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -187,6 +189,17 @@ fn groups(state: &SettingsState) -> Vec<Group> {
         )),
     }];
 
+    let idle = state.backup && !state.busy;
+    let backup = vec![
+        Row {
+            label: tr("Save a copy"),
+            control: Control::Button(tr("Save..."), Action::SaveBackup, idle),
+            hint: Some(tr("Your devices with their names, icons and lighting, all settings, battery history and your own language files.")),
+        },
+        Row { label: tr("Restore from a copy"), control: Control::Button(tr("Restore..."), Action::RestoreBackup, idle), hint: None },
+        Row { label: tr("Automatic copies"), control: Control::Button(tr("Open folder"), Action::OpenBackups, state.backup), hint: None },
+    ];
+
     let mut system = vec![
         Row { label: tr("Start with Windows"), control: Control::Toggle(state.startup, Action::ToggleStartup), hint: None },
         Row { label: update_label, control: Control::Button(update_button, Action::CheckUpdates, !state.busy), hint: None },
@@ -216,6 +229,7 @@ fn groups(state: &SettingsState) -> Vec<Group> {
         Group { glyph: GLYPH_APPEARANCE, title: tr("Appearance"), rows: appearance },
         Group { glyph: GLYPH_NOTIFICATIONS, title: tr("Notifications"), rows: notifications },
         Group { glyph: GLYPH_BLUETOOTH, title: tr("Bluetooth"), rows: sound },
+        Group { glyph: GLYPH_BACKUP, title: tr("Backup"), rows: backup },
         Group { glyph: GLYPH_SYSTEM, title: tr("System"), rows: system },
     ]
 }
@@ -245,13 +259,17 @@ fn card_height(group: &Group) -> i32 {
 /// A row's height: `ROW`, or taller to fit its hint.
 fn row_height(row: &Row) -> i32 {
     match &row.hint {
-        Some(hint) => s(HINT_PAD) * 2 + s(LABEL_LINE) + s(HINT_GAP) + hint_size(hint).1,
+        Some(hint) => s(HINT_PAD) * 2 + s(LABEL_LINE) + s(HINT_GAP) + hint_size(hint, hint_width(row)).1,
         None => s(ROW),
     }
 }
 
-/// Width of a hint's text: the card's inside, less the room of the switch on its right.
-fn hint_width() -> i32 {
+/// Width of a hint's text: the card's inside, less the room of the control on its right.
+fn hint_width(row: &Row) -> i32 {
+    let control = match &row.control {
+        Control::Button(name, ..) => s(INNER) + button_width(name) + s(HINT_BUTTON_GAP),
+        _ => s(HINT_CONTROL),
+    };
     let window = WINDOW.get();
     let mut client = RECT { right: s(WIDTH), ..Default::default() };
     if is_open() {
@@ -259,18 +277,31 @@ fn hint_width() -> i32 {
             let _ = GetClientRect(window, &mut client);
         }
     }
-    (client.right - s(SIDE) * 2 - s(INNER) - s(HINT_CONTROL)).max(s(120))
+    (client.right - s(SIDE) * 2 - s(INNER) - control).max(s(120))
 }
 
-/// The hint wrapped to `hint_width`: (width, height).
-fn hint_size(hint: &str) -> (i32, i32) {
+fn button_width(name: &str) -> i32 {
+    unsafe {
+        let memory = CreateCompatibleDC(None);
+        let font = ui_fonts::ui_regular(-s(13));
+        let previous = SelectObject(memory, font.into());
+        let width = text_width(memory, name) + s(40);
+        let _ = SelectObject(memory, previous);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(memory);
+        width.max(s(96))
+    }
+}
+
+/// The hint wrapped to `width`: (width, height).
+fn hint_size(hint: &str, width: i32) -> (i32, i32) {
     unsafe {
         let memory = CreateCompatibleDC(None);
         let font = ui_fonts::ui_regular(-s(12));
         let previous = SelectObject(memory, font.into());
         let mut text = wide(hint);
         text.pop();
-        let mut rect = RECT { right: hint_width(), ..Default::default() };
+        let mut rect = RECT { right: width, ..Default::default() };
         DrawTextW(memory, &mut text, &mut rect, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
         let _ = SelectObject(memory, previous);
         let _ = DeleteObject(font.into());
@@ -340,6 +371,22 @@ fn max_scroll(window: HWND) -> i32 {
 pub fn is_open() -> bool {
     let window = WINDOW.get();
     !window.is_invalid() && unsafe { IsWindow(Some(window)).as_bool() }
+}
+
+/// The open window, for a dialog over it.
+pub fn window() -> Option<HWND> {
+    is_open().then(|| WINDOW.get())
+}
+
+/// Runs a dialog that Windows does not tie to this window: meanwhile the window takes no clicks.
+pub fn under_dialog<T>(dialog: impl FnOnce() -> T) -> T {
+    let Some(window) = window() else { return dialog() };
+    unsafe {
+        let _ = EnableWindow(window, false);
+        let result = dialog();
+        let _ = EnableWindow(window, true);
+        result
+    }
 }
 
 pub fn open(state: SettingsState) {
@@ -435,6 +482,10 @@ pub fn refresh_if_open(state: SettingsState) {
 
 fn close() {
     let window = WINDOW.get();
+    // Not from under a dialog.
+    if !window.is_invalid() && !unsafe { IsWindowEnabled(window) }.as_bool() {
+        return;
+    }
     WINDOW.set(HWND(std::ptr::null_mut()));
     if !window.is_invalid() && unsafe { IsWindow(Some(window)) }.as_bool() {
         // Fade out with a slight drop, then go.
@@ -598,8 +649,12 @@ fn render(memory: HDC, client: RECT, state: &SettingsState) -> Vec<(RECT, Hit)> 
                     let mut text = wide(hint);
                     text.pop();
                     let hint_top = top + s(HINT_PAD) + s(LABEL_LINE) + s(HINT_GAP);
-                    let mut rect =
-                        RECT { left: card.left + indent, top: hint_top, right: card.left + indent + hint_width(), bottom: row_rect.bottom };
+                    let mut rect = RECT {
+                        left: card.left + indent,
+                        top: hint_top,
+                        right: card.left + indent + hint_width(row),
+                        bottom: row_rect.bottom,
+                    };
                     DrawTextW(memory, &mut text, &mut rect, DT_WORDBREAK | DT_NOPREFIX);
                     let _ = SelectObject(memory, body.into());
                     let _ = DeleteObject(hint_font.into());
@@ -652,9 +707,8 @@ fn render(memory: HDC, client: RECT, state: &SettingsState) -> Vec<(RECT, Hit)> 
                     }
                     Control::Button(name, action, enabled) => {
                         let _ = SelectObject(memory, small.into());
-                        let width = text_width(memory, name) + s(40);
                         let button = RECT {
-                            left: control_right - width.max(s(96)),
+                            left: control_right - button_width(name),
                             top: mid - s(CONTROL_H) / 2,
                             right: control_right,
                             bottom: mid + s(CONTROL_H) / 2,
@@ -850,7 +904,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 LRESULT(0)
             }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-                close();
+                // A key still held from closing a dialog (bit 30: it was down before) is not meant.
+                if lparam.0 & (1 << 30) == 0 {
+                    close();
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -908,6 +965,7 @@ mod tests {
             bt_sound_fix: true,
             update_check: true,
             update_install: true,
+            backup: true,
         };
         let height = s(CAPTION) + content_height(&state);
         for light in [false, true] {

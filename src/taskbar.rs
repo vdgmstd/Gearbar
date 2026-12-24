@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -32,6 +33,7 @@ use gearbar::{
 const CLASS: PCWSTR = w!("GearBarController");
 const VIEW_CLASS: PCWSTR = w!("GearBarTaskbar");
 const NOTICE_CLASS: PCWSTR = w!("GearBarNotice");
+use crate::backup::{self, Backup, Problem};
 use crate::{chart, dpi, flyout, history, preferences::Preferences, strip, support, updater};
 /// A toast: a symbol (Segoe Fluent / MDL2 glyph) in its colour, a title and optional detail lines.
 #[derive(Clone)]
@@ -186,6 +188,19 @@ fn run_mic_fix(keys: Vec<String>) -> Vec<(String, MicFix)> {
         .collect()
 }
 
+/// Turns the microphones of these Bluetooth devices (keys) on again.
+fn allow_microphones(keys: BTreeSet<String>) {
+    if keys.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for key in keys {
+            let owner = gearbar::audio_endpoints::Owner { key, hw: None };
+            gearbar::audio_endpoints::set_allowed(&owner, gearbar::audio_endpoints::Flow::Input, true);
+        }
+    });
+}
+
 /// How often a plugged-in receiver whose device is off is asked whether the device came on.
 /// Just under the 1 s tick, so timer jitter never skips a tick. About 1 ms of CPU per check.
 const RECEIVER_CHECK: Duration = Duration::from_millis(900);
@@ -240,6 +255,10 @@ enum Job {
     Update(Result<Option<updater::Release>, String>, bool),
     /// With whether the user asked for it.
     Install(Result<bool, String>, bool),
+    /// The file the user chose for a backup; None: they changed their mind.
+    BackupPath(Result<Option<PathBuf>, Problem>),
+    BackupSaved(Result<PathBuf, Problem>),
+    BackupRead(Result<Option<Box<Backup>>, Problem>),
 }
 
 struct Drag {
@@ -542,17 +561,67 @@ impl State {
             self.next_mic_check = Instant::now();
         } else {
             self.mic_fix_pending.clear();
-            let blocked: Vec<String> = std::mem::take(&mut self.preferences.mic_blocked).into_iter().collect();
+            let blocked = std::mem::take(&mut self.preferences.mic_blocked);
             self.preferences.save();
-            if !blocked.is_empty() {
-                std::thread::spawn(move || {
-                    for key in blocked {
-                        let owner = gearbar::audio_endpoints::Owner { key, hw: None };
-                        gearbar::audio_endpoints::set_allowed(&owner, gearbar::audio_endpoints::Flow::Input, true);
-                    }
-                });
-            }
+            allow_microphones(blocked);
         }
+    }
+
+    /// Puts a backup in the place of the current state, on disk and in the running program. After an
+    /// error everything is as before.
+    fn restore(&mut self, backup: &Backup) -> Result<(), String> {
+        let mut preferences = self.preferences.restored(&backup.preferences).ok_or_else(|| Problem::Damaged.text())?;
+        let before = backup::Settings::now(self.preferences.to_json());
+        let folder = backup::folder().map_err(|problem| problem.text())?;
+        let copy = backup::save_automatic(&folder, &before).map_err(|problem| {
+            trf("The current settings could not be saved first, so nothing was changed: {error}", &[("error", &problem.text())])
+        })?;
+        // Microphones turned off here are still to be allowed again one day.
+        preferences.mic_blocked.append(&mut self.preferences.mic_blocked.clone());
+        preferences.show_somewhere(&current_displays());
+
+        let files = backup.write_files(&folder).map_err(|problem| problem.text())?;
+        let ignored = backup.ignored.as_ref().filter(|list| **list != before.ignored);
+        if !ignored.is_none_or(|list| device::set_ignore_list(list)) || !preferences.save() {
+            if ignored.is_some() {
+                device::set_ignore_list(&before.ignored);
+            }
+            files.roll_back();
+            return Err(tr("Windows did not save the settings."));
+        }
+        backup::remove_old(&folder, &copy);
+        self.preferences = preferences;
+        self.take_over(backup);
+        Ok(())
+    }
+
+    /// The rest of a restore: what the program holds in memory, and the devices themselves.
+    fn take_over(&mut self, backup: &Backup) {
+        let allowed: BTreeSet<String> = self.preferences.mic_blocked.intersection(&self.preferences.mic_allowed).cloned().collect();
+        self.preferences.mic_blocked.retain(|key| !allowed.contains(key));
+        if !allowed.is_empty() {
+            self.preferences.save();
+            allow_microphones(allowed);
+        }
+        self.on_sound_fix_changed();
+        // Only the lights the backup knows: the others stay as they are.
+        let mentioned = |key: &String| backup.preferences["lights"].get(key).is_some();
+        let looks: lighting::Looks =
+            self.preferences.lights.iter().filter(|(key, _)| mentioned(key)).map(|(k, l)| (k.clone(), *l)).collect();
+        if !looks.is_empty() {
+            self.set_lights(looks, true);
+        }
+        if let Some(rows) = &backup.remembered {
+            let (devices, last_online) = crate::remembered::decode(rows);
+            let here = |device: &DeviceStatus| device.connected && (!device.asleep || device.hw.is_some_and(device::hid_plugged));
+            self.readings = crate::remembered::restored(&self.readings, devices, here);
+            self.last_online = last_online;
+            self.misses.clear();
+            crate::remembered::save(&self.readings, &self.last_online);
+        }
+        // Read everything anew: other devices may be ignored or set up by hand now.
+        device::invalidate_hid_cache();
+        self.poll();
     }
 
     /// Runs the sound fix for queued devices (once a second, only in the 20 s after a Bluetooth
@@ -780,7 +849,8 @@ impl State {
             self.preferences.update_tried = release.version.clone();
             self.preferences.save();
         }
-        self.do_job(move || Job::Install(updater::install(&release), manual));
+        let preferences = self.preferences.to_json();
+        self.do_job(move || Job::Install(updater::install(&release, || backup::before_update(preferences)), manual));
     }
 
     fn finished_job(&mut self) -> Option<Job> {
@@ -1065,6 +1135,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 if message == WM_TIMER && wparam.0 == POLL_TIMER {
                     let _ = KillTimer(Some(window), POLL_TIMER);
                 }
+                let was_busy = STATE.with(|state| state.borrow().as_ref().unwrap().job.is_some());
                 let (readings, all, changed, lights, job, warning, due) = STATE.with(|state| {
                     let mut state = state.borrow_mut();
                     let state = state.as_mut().unwrap();
@@ -1105,6 +1176,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 }
                 if let Some(job) = job {
                     complete_job(window, job);
+                }
+                // The settings window greys its buttons while a job runs.
+                if STATE.with(|state| state.borrow().as_ref().unwrap().job.is_some()) != was_busy {
+                    crate::settings_window::refresh_if_open(flyout_settings_state());
                 }
                 LRESULT(0)
             }
@@ -1650,6 +1725,7 @@ fn flyout_settings_state() -> flyout::SettingsState {
             bt_sound_fix: state.preferences.bt_sound_fix,
             update_check: state.preferences.update_check,
             update_install: state.preferences.update_install,
+            backup: !state.demo,
         }
     })
 }
@@ -1788,6 +1864,9 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
         }
         flyout::Action::ToggleUpdateCheck => (28, 0),
         flyout::Action::ToggleUpdateInstall => (29, 0),
+        flyout::Action::SaveBackup => (30, 0),
+        flyout::Action::RestoreBackup => (31, 0),
+        flyout::Action::OpenBackups => (32, 0),
     }
 }
 
@@ -2157,6 +2236,28 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                 start_update();
             } else {
                 STATE.with(|state| state.borrow_mut().as_mut().unwrap().check_updates(true));
+            }
+        }
+        30 | 31 => {
+            let Some(owner) = crate::settings_window::window().map(|window| window.0 as isize) else { return };
+            // The dialog has a thread of its own, so the program goes on under it.
+            STATE.with(|state| {
+                state.borrow_mut().as_mut().unwrap().do_job(move || {
+                    if code == 30 {
+                        return Job::BackupPath(backup::ask_path(owner, Some(&backup::suggested_name())));
+                    }
+                    let chosen = backup::ask_path(owner, None);
+                    Job::BackupRead(chosen.and_then(|path| path.map(|path| backup::read_file(&path).map(Box::new)).transpose()))
+                });
+            });
+            crate::settings_window::refresh_if_open(flyout_settings_state());
+        }
+        32 => {
+            if STATE.with(|state| state.borrow().as_ref().unwrap().demo) {
+                return;
+            }
+            if let Err(problem) = backup::open_folder(crate::settings_window::window().unwrap_or(window)) {
+                show_notice(window, Notice::warning(problem.text()), 8000);
             }
         }
         13 => unsafe {
@@ -2672,6 +2773,21 @@ fn complete_job(window: HWND, job: Job) {
         Job::Install(Ok(true), _) => unsafe {
             let _ = DestroyWindow(window);
         },
+        Job::BackupPath(Ok(Some(path))) => STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let state = state.as_mut().unwrap();
+            let preferences = state.preferences.to_json();
+            state.do_job(move || Job::BackupSaved(backup::save(&path, &backup::Settings::now(preferences)).map(|()| path)));
+        }),
+        Job::BackupSaved(Ok(path)) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            show_notice(window, Notice::with(gearbar::icons::Icon::Check, tr("Copy saved"), name), 6000);
+        }
+        Job::BackupPath(Err(problem)) | Job::BackupSaved(Err(problem)) => {
+            show_notice(window, Notice::warning(trf("Could not save the copy:\n{error}", &[("error", &problem.text())])), 8000);
+        }
+        Job::BackupRead(Ok(Some(backup))) => restore_backup(window, &backup),
+        Job::BackupRead(Err(problem)) => restore_failed(window, &problem.text()),
         Job::Install(Err(error), manual) => {
             // Nothing was installed: the next check may try again.
             STATE.with(|state| {
@@ -2685,6 +2801,65 @@ fn complete_job(window: HWND, job: Job) {
             }
         }
         _ => {}
+    }
+}
+
+/// Not while STATE is borrowed: Windows tells every window about the change at once, this program's
+/// too (WM_SETTINGCHANGE).
+fn restore_pointer(wanted: gearbar::pointer::PointerState) {
+    let now = gearbar::pointer::read();
+    if wanted.speed != now.speed {
+        gearbar::pointer::set_speed(wanted.speed, true);
+    }
+    if wanted.precision != now.precision {
+        gearbar::pointer::set_precision(wanted.precision);
+    }
+}
+
+fn restore_failed(window: HWND, error: &str) {
+    show_notice(window, Notice::warning(trf("Could not restore the copy:\n{error}", &[("error", error)])), 8000);
+}
+
+/// Asks, then restores a backup; the running program takes everything over.
+fn restore_backup(window: HWND, backup: &Backup) {
+    let question = trf(
+        "Restore the copy from {date}?\n\nDevices in it: {count}. It replaces your current settings; a copy of them is saved first.",
+        &[("date", &backup.date()), ("count", &backup.device_count().to_string())],
+    );
+    // STATE is free while the dialog runs its own message loop.
+    if !crate::settings_window::under_dialog(|| flyout::show_confirm_dialog(&question)) {
+        return;
+    }
+    if let Err(error) = STATE.with(|state| state.borrow_mut().as_mut().unwrap().restore(backup)) {
+        restore_failed(window, &error);
+        return;
+    }
+    let (strip, all, lights, startup) = STATE.with(|state| {
+        let state = state.borrow();
+        let state = state.as_ref().unwrap();
+        let preferences = &state.preferences;
+        crate::theme::set_light(preferences.light);
+        crate::theme::set_low_battery(preferences.low_battery);
+        strip::set_style(preferences.strip_style);
+        crate::i18n::set_language(&preferences.language);
+        (state.visible(), state.flyout_devices(), state.lights.clone(), preferences.apply_startup())
+    });
+    unsafe {
+        sync_taskbars(&strip, true);
+        sync_tray_icon(window);
+    }
+    if let Some(pointer) = backup.pointer {
+        restore_pointer(pointer);
+    }
+    flyout::on_theme_changed();
+    flyout::set_lights(&lights);
+    refresh_flyout();
+    // Its history is read when it paints.
+    chart::refresh_names(&all);
+    if startup {
+        show_notice(window, Notice::with(gearbar::icons::Icon::Check, tr("Copy restored"), backup.date()), 6000);
+    } else {
+        show_notice(window, Notice::warning(tr("Could not change Windows startup.")), 6000);
     }
 }
 

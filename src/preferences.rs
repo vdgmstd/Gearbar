@@ -107,6 +107,24 @@ impl Preferences {
     pub fn load(demo: bool) -> Self {
         let stored = if demo { None } else { reg_get_string(SETTINGS, "Preferences") };
         let json: Value = stored.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null);
+        let preferences = Self::from_json(&json);
+        if !demo {
+            crate::theme::set_light(preferences.light);
+            crate::strip::set_style(preferences.strip_style);
+            let _ = preferences.apply_startup();
+            // Persist the default so later loads keep a stable On/Off choice.
+            // Also rewrite when migrating off legacy displays/widget_side-only shapes.
+            let needs_migration_save = json.get("startup").is_none()
+                || (json.get("placements").is_none() && (json.get("displays").is_some() || json.get("widget_side").is_some()));
+            if needs_migration_save {
+                preferences.save();
+            }
+        }
+        preferences
+    }
+
+    /// The settings in `json`; a missing or unusable value becomes its default.
+    pub fn from_json(json: &Value) -> Self {
         let low = json["low_battery"].as_i64().unwrap_or(15) as i32;
         let hidden: BTreeSet<String> = json["hidden"].as_array().map(|items| strings(items)).unwrap_or_default();
         let order: Vec<String> =
@@ -145,8 +163,8 @@ impl Preferences {
             _ => crate::strip::STYLE_BATTERY,
         };
         let language = json["language"].as_str().map(str::trim).filter(|code| !code.is_empty()).unwrap_or("auto").to_string();
-        let (default_placement, placements) = migrate_placements(&json);
-        let preferences = Self {
+        let (default_placement, placements) = migrate_placements(json);
+        Self {
             widget: json["widget"].as_bool().unwrap_or(true),
             displays: json["displays"].as_array().map(|items| strings(items)),
             hidden,
@@ -174,68 +192,90 @@ impl Preferences {
             update_check: json["update_check"].as_bool().unwrap_or(true),
             update_install: json["update_install"].as_bool().unwrap_or(true),
             update_tried: json["update_tried"].as_str().unwrap_or_default().to_owned(),
-        };
-        if !demo {
-            crate::theme::set_light(preferences.light);
-            crate::strip::set_style(preferences.strip_style);
-            let _ = apply_startup(preferences.startup);
-            // Persist the default so later loads keep a stable On/Off choice.
-            // Also rewrite when migrating off legacy displays/widget_side-only shapes.
-            let needs_migration_save = json.get("startup").is_none()
-                || (json.get("placements").is_none() && (json.get("displays").is_some() || json.get("widget_side").is_some()));
-            if needs_migration_save {
-                preferences.save();
-            }
         }
-        preferences
     }
 
-    pub fn save(&self) {
-        let placements_json = self.placements.as_ref().map(|map| {
-            let mut obj = Map::new();
-            for (id, place) in map {
-                obj.insert(id.clone(), Value::String(place.as_str().to_owned()));
+    pub fn to_json(&self) -> Value {
+        json!({
+            "widget": self.widget,
+            "hidden": self.hidden,
+            "order": self.order,
+            "names": self.names,
+            "icons": self.icons,
+            "low_battery": self.low_battery,
+            "startup": self.startup,
+            "light": self.light,
+            "strip_style": match self.strip_style {
+                crate::strip::STYLE_PERCENT => "percent",
+                crate::strip::STYLE_BOTH => "both",
+                _ => "battery",
+            },
+            "show_offline": self.show_offline,
+            "offline_open": self.offline_open,
+            "expanded": self.expanded,
+            "keep_last": self.keep_last,
+            "language": self.language,
+            "default_side": self.default_placement.as_str(),
+            "placements": self.placements.as_ref().map(|map| map.iter().map(|(id, place)| (id.clone(), place.as_str())).collect::<BTreeMap<_, _>>()),
+            "bt_sound_fix": self.bt_sound_fix,
+            "mic_allowed": self.mic_allowed,
+            "mic_blocked": self.mic_blocked,
+            "lights": self.lights.iter().map(|(key, look)| (key.clone(), look.to_json())).collect::<Map<_, _>>(),
+            "update_check": self.update_check,
+            "update_install": self.update_install,
+            "update_tried": self.update_tried,
+        })
+    }
+
+    /// False when Windows did not take them.
+    pub fn save(&self) -> bool {
+        reg_set_string(SETTINGS, "Preferences", &self.to_json().to_string())
+    }
+
+    /// These settings with those of a backup in their place. What the backup does not mention stays
+    /// as it is (among the lights: each light), and what this version does not know is ignored.
+    /// None when a value is of the wrong kind.
+    pub fn restored(&self, backup: &Value) -> Option<Self> {
+        let backup = backup.as_object()?;
+        let mut json = self.to_json();
+        for (key, current) in json.as_object_mut()? {
+            let Some(value) = backup.get(key) else { continue };
+            if !fits(key, current, value) {
+                return None;
             }
-            Value::Object(obj)
-        });
-        let _ = reg_set_string(
-            SETTINGS,
-            "Preferences",
-            &json!({
-                "widget": self.widget,
-                "hidden": self.hidden,
-                "order": self.order,
-                "names": self.names,
-                "icons": self.icons,
-                "low_battery": self.low_battery,
-                "startup": self.startup,
-                "light": self.light,
-                "strip_style": match self.strip_style {
-                    crate::strip::STYLE_PERCENT => "percent",
-                    crate::strip::STYLE_BOTH => "both",
-                    _ => "battery",
-                },
-                "show_offline": self.show_offline,
-                "offline_open": self.offline_open,
-                "expanded": self.expanded,
-                "keep_last": self.keep_last,
-                "language": self.language,
-                "default_side": self.default_placement.as_str(),
-                "placements": placements_json,
-                "bt_sound_fix": self.bt_sound_fix,
-                "mic_allowed": self.mic_allowed,
-                "mic_blocked": self.mic_blocked,
-                "lights": self.lights.iter().map(|(key, look)| (key.clone(), look.to_json())).collect::<Map<_, _>>(),
-                "update_check": self.update_check,
-                "update_install": self.update_install,
-                "update_tried": self.update_tried,
-            })
-            .to_string(),
-        );
+            match (key.as_str(), value) {
+                ("lights", Value::Object(looks)) => current.as_object_mut()?.extend(looks.clone()),
+                _ => *current = value.clone(),
+            }
+        }
+        let mut restored = Self::from_json(&json);
+        // A number or a word that is none of the choices was read as the default.
+        let read = restored.to_json();
+        let single = |value: &Value| !matches!(value, Value::Array(_) | Value::Object(_) | Value::Null);
+        if json.as_object()?.iter().any(|(key, value)| single(value) && read[key] != *value) {
+            return None;
+        }
+        restored.update_tried = self.update_tried.clone();
+        Some(restored)
+    }
+
+    /// A backup from a PC with other monitors can leave the widget on none of those `connected`:
+    /// then these get the default place.
+    pub fn show_somewhere(&mut self, connected: &BTreeSet<String>) {
+        let Some(map) = &mut self.placements else { return };
+        let shown = |id: &String| map.get(id).is_some_and(|place| place.shows());
+        if map.values().any(|place| place.shows()) && !connected.iter().any(shown) {
+            map.retain(|id, _| !connected.contains(id));
+        }
     }
 
     pub fn toggle_startup(&mut self) -> bool {
         self.startup = !self.startup;
+        self.apply_startup()
+    }
+
+    /// Has Windows start GearBar, or not, as chosen.
+    pub fn apply_startup(&self) -> bool {
         apply_startup(self.startup)
     }
 
@@ -406,6 +446,21 @@ impl DisplayPlacement {
     }
 }
 
+/// Whether a backup's `value` is of the same kind as the setting `current` that it replaces.
+fn fits(key: &str, current: &Value, value: &Value) -> bool {
+    match (key, current, value) {
+        ("lights", _, Value::Object(looks)) => looks.values().all(|look| Look::from_json(look).is_some()),
+        ("placements", _, Value::Null) => true,
+        ("placements", _, Value::Object(places)) => {
+            places.values().all(|place| place.as_str().is_some_and(|place| DisplayPlacement::parse(place).as_str() == place))
+        }
+        (_, Value::Bool(_), Value::Bool(_)) | (_, Value::Number(_), Value::Number(_)) | (_, Value::String(_), Value::String(_)) => true,
+        (_, Value::Array(_), Value::Array(items)) => items.iter().all(Value::is_string),
+        (_, Value::Object(_), Value::Object(map)) => map.values().all(Value::is_string),
+        _ => false,
+    }
+}
+
 fn strings(items: &[Value]) -> BTreeSet<String> {
     items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
 }
@@ -474,6 +529,79 @@ mod tests {
         let map = placements.expect("materialized");
         assert_eq!(map.get(r"\\.\DISPLAY2"), Some(&DisplayPlacement::Left));
         assert!(!map.contains_key(r"\\.\DISPLAY1"));
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let mut preferences = Preferences::load(true);
+        let defaults = preferences.to_json();
+        assert_eq!(Preferences::from_json(&defaults).to_json(), defaults);
+        preferences.set_placement("1", DisplayPlacement::Left, &["1".into(), "2".into()]);
+        preferences.set_custom_name("mouse:1", "Desk mouse");
+        preferences.set_custom_icon("mouse:1", Some("xbox"));
+        preferences.strip_style = crate::strip::STYLE_BOTH;
+        preferences.lights.insert("light:1".into(), Look::UNTOUCHED);
+        preferences.update_tried = "1.5.0".into();
+        let json = preferences.to_json();
+        assert_ne!(json, defaults);
+        assert_eq!(Preferences::from_json(&json).to_json(), json);
+    }
+
+    #[test]
+    fn a_backup_changes_only_what_it_mentions() {
+        let mut now = Preferences::load(true);
+        now.low_battery = 25;
+        now.update_tried = "1.5.0".into();
+        now.set_custom_name("mouse:1", "Mine");
+        now.lights.insert("light:here".into(), Look::UNTOUCHED);
+        now.lights.insert("light:both".into(), Look::UNTOUCHED);
+        let off = Look { on: false, ..Look::UNTOUCHED };
+        let backup = json!({
+            "names": { "mouse:2": "Other" },
+            "lights": { "light:both": off.to_json() },
+            "update_tried": "9.9.9",
+            "displays": ["1"],
+            "from_the_future": 5,
+        });
+        let restored = now.restored(&backup).unwrap();
+        assert_eq!((restored.low_battery, restored.update_tried.as_str()), (25, "1.5.0"));
+        assert_eq!(restored.names, BTreeMap::from([("mouse:2".to_string(), "Other".to_string())]));
+        assert_eq!(restored.lights, Looks::from([("light:here".into(), Look::UNTOUCHED), ("light:both".into(), off)]));
+        assert!(restored.placements.is_none());
+    }
+
+    #[test]
+    fn a_backup_with_wrong_values_is_refused() {
+        let now = Preferences::load(true);
+        for wrong in [
+            json!([]),
+            json!({ "widget": 1 }),
+            json!({ "low_battery": "15" }),
+            json!({ "low_battery": 16 }),
+            json!({ "keep_last": 257 }),
+            json!({ "strip_style": "huge" }),
+            json!({ "order": ["a", 1] }),
+            json!({ "names": { "a": null } }),
+            json!({ "placements": { "1": "middle" } }),
+            json!({ "placements": [] }),
+            json!({ "lights": { "a": { "on": true } } }),
+        ] {
+            assert!(now.restored(&wrong).is_none(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_backup_from_other_monitors_hides_nothing() {
+        let connected: BTreeSet<String> = ["1".to_string()].into();
+        let mut preferences = Preferences::load(true);
+        let place = |preferences: &mut Preferences, first, second| {
+            preferences.placements = Some(BTreeMap::from([("1".to_string(), first), ("2".to_string(), second)]));
+            preferences.show_somewhere(&connected);
+            preferences.placement_among("1", &connected)
+        };
+        assert_eq!(place(&mut preferences, DisplayPlacement::Off, DisplayPlacement::Left), DisplayPlacement::Right);
+        assert_eq!(place(&mut preferences, DisplayPlacement::Off, DisplayPlacement::Off), DisplayPlacement::Off);
+        assert_eq!(place(&mut preferences, DisplayPlacement::Left, DisplayPlacement::Off), DisplayPlacement::Left);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 mod acrylic;
 mod anim;
 mod app_icon;
+mod backup;
 mod chart;
 mod compatible;
 mod dpi;

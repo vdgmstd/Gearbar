@@ -32,7 +32,7 @@ fn file_for(exe: &Path) -> &'static str {
     if exe.with_file_name("unins000.exe").exists() { INSTALLER } else { PROGRAM }
 }
 
-fn version(value: &str) -> Option<[u32; 3]> {
+pub fn version(value: &str) -> Option<[u32; 3]> {
     let pieces: Vec<_> = value.trim_start_matches(['v', 'V']).split('.').collect();
     if !(2..=3).contains(&pieces.len()) || pieces.iter().any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
         return None;
@@ -116,9 +116,10 @@ fn download(release: &Release) -> Result<(Vec<u8>, String), String> {
 }
 
 /// Installs the release. True: this process has to end now, its successor waits for that; the
-/// installer ends it by itself.
-pub fn install(release: &Release) -> Result<bool, String> {
+/// installer ends it by itself. `before` runs once the download is there and good.
+pub fn install(release: &Release, before: impl FnOnce()) -> Result<bool, String> {
     let (bytes, expected) = download(release)?;
+    before();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     if release.file == PROGRAM {
         replace(&exe, &bytes, &expected)?;

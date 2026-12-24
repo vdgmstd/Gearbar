@@ -306,12 +306,18 @@ impl PollContext {
     }
 }
 
-/// HKCU\Software\GearBar\IgnoreDevices: "VID:PID" pairs.
+/// HKCU\Software\GearBar\IgnoreDevices: "VID:PID" pairs, as the user wrote them.
+pub fn ignore_list() -> String {
+    crate::util::reg_get_string("Software\\GearBar", "IgnoreDevices").unwrap_or_default()
+}
+
+pub fn set_ignore_list(text: &str) -> bool {
+    crate::util::reg_set_string("Software\\GearBar", "IgnoreDevices", text)
+}
+
 fn ignored_devices() -> Vec<(u16, u16)> {
-    let Some(text) = crate::util::reg_get_string("Software\\GearBar", "IgnoreDevices") else {
-        return Vec::new();
-    };
-    text.split([',', ';', ' '])
+    ignore_list()
+        .split([',', ';', ' '])
         .filter_map(|p| {
             let (v, d) = p.trim().split_once(':')?;
             Some((u16::from_str_radix(v, 16).ok()?, u16::from_str_radix(d, 16).ok()?))

@@ -164,6 +164,10 @@ pub enum Action {
     ToggleUpdateCheck,
     /// Settings window → install updates by itself on / off.
     ToggleUpdateInstall,
+    /// Settings window → save a backup to a file / restore one / show the automatic ones.
+    SaveBackup,
+    RestoreBackup,
+    OpenBackups,
     /// Manual update check, or install when a release is already queued.
     CheckUpdates,
     Exit,
@@ -208,6 +212,8 @@ pub struct SettingsState {
     pub bt_sound_fix: bool,
     pub update_check: bool,
     pub update_install: bool,
+    /// The backup buttons work: not with `--demo`, which leaves everything as it is.
+    pub backup: bool,
 }
 
 #[derive(Clone, Default)]
@@ -5711,7 +5717,12 @@ fn themed_dialog(message: &str, buttons: DialogButtons) -> bool {
         let _ = InvalidateRect(Some(window), None, false);
 
         let mut message_msg = MSG::default();
-        while THEMED.with(|t| t.borrow().as_ref().is_some_and(|st| !st.done)) && GetMessageW(&mut message_msg, None, 0, 0).0 > 0 {
+        while THEMED.with(|t| t.borrow().as_ref().is_some_and(|st| !st.done)) {
+            if GetMessageW(&mut message_msg, None, 0, 0).0 <= 0 {
+                // The program ends: that is for the main loop to know too.
+                PostQuitMessage(0);
+                break;
+            }
             let _ = TranslateMessage(&message_msg);
             DispatchMessageW(&message_msg);
             if !IsWindow(Some(window)).as_bool() {
@@ -6478,6 +6489,7 @@ mod tests {
                 bt_sound_fix: true,
                 update_check: true,
                 update_install: true,
+                backup: true,
             },
         }
     }

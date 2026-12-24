@@ -17,6 +17,9 @@ matching GitHub release.
   B850M EAGLE WIFI7; the others wait for a confirmation on hardware.
 - **Automatic updates** from GitHub releases, checked against the release's SHA-256 list, for the installed and the
   portable version. Checking and installing can be switched off separately in *Settings → System*.
+- **Backup and restore** in *Settings → Backup*: one file with the devices, their names, icons and lighting, all
+  settings, battery history, language files and the pointer settings. It is taken over without a restart, also on another
+  PC. GearBar saves a copy by itself before a restore and before an update and keeps the last five.
 
 ### Changed
 
