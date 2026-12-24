@@ -560,6 +560,8 @@ pub enum Command {
 pub struct Found {
     pub seq: u32,
     pub lights: Vec<Light>,
+    /// Keys of those whose drawn effect the user ended in Windows' settings.
+    pub given: BTreeSet<String>,
 }
 
 /// How long after a change to look whether another program painted over it.
@@ -888,7 +890,7 @@ impl Worker {
                 }
             })
             .collect();
-        Found { seq: self.seq, lights }
+        Found { seq: self.seq, lights, given: self.given.clone() }
     }
 }
 

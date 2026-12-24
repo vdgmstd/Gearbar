@@ -547,13 +547,12 @@ impl State {
         let Some(found) = results.try_iter().last().filter(|found| found.seq == self.lights_seq) else { return false };
         self.lights = found.lights;
         // A scene the user ended in Windows' settings does not come back at the next start either.
-        let ended = |light: &&lighting::Light| {
-            let is_scene = |look: &lighting::Look| look.on && look.effect.is_drawn();
-            self.preferences.lights.get(&light.key).is_some_and(is_scene)
-                && !is_scene(&light.look)
-                && light.look.effect != lighting::Effect::Device
-        };
-        let ended: lighting::Looks = self.lights.iter().filter(ended).map(|light| (light.key.clone(), light.look)).collect();
+        let ended: lighting::Looks = self
+            .lights
+            .iter()
+            .filter(|light| found.given.contains(&light.key) && self.preferences.lights.get(&light.key) != Some(&light.look))
+            .map(|light| (light.key.clone(), light.look))
+            .collect();
         if !ended.is_empty() {
             self.preferences.lights.extend(ended);
             self.preferences.save();
