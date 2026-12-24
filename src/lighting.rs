@@ -13,7 +13,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::device::{self, DeviceKind};
-use crate::hid::HidColl;
+use crate::drivers::logitech::physical_key;
+use crate::hid::{self, HidColl};
 
 mod asus;
 mod hubs;
@@ -102,7 +103,7 @@ impl Look {
 pub enum Note {
     #[default]
     None,
-    /// The device sleeps: the look is shown when it wakes up.
+    /// The device sleeps: the look is shown once a look around for lights finds it awake.
     Asleep,
     /// Another program (its maker's) painted over the look.
     Overridden,
@@ -276,8 +277,11 @@ struct Target {
     coll: HidColl,
     /// The driver's own: transaction id, LED ids, ...
     data: Vec<u8>,
-    /// What the light shows now, where that can be read; None: the look GearBar chose last.
+    /// What the light shows now, where that can be read (Windows' lights); None: the look GearBar
+    /// chose last.
     current: Option<Look>,
+    /// The brightness of its own lighting in percent, where that can be read.
+    level: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,8 +299,11 @@ struct Driver {
     show: fn(&Target, &Look, settled: bool) -> Shown,
     /// Whether the light still shows what `show` put there; drivers that cannot tell say yes.
     holds: fn(&Target) -> bool,
-    /// The lights lose their look without power, and GearBar shows it again.
-    volatile: bool,
+    /// For lights that lose their look without power: shows it again. Drivers whose devices keep
+    /// it, or might save each change, have none or leave out what is saved.
+    again: Option<fn(&Target, &Look) -> Shown>,
+    /// Nothing tells when the light was off for a while, so its look is shown at every look around.
+    blind: fn(&Target) -> bool,
     /// Off only dims the light, so its own lighting is back when it is switched on again. Elsewhere
     /// off paints it black, and only `Effect::Device`, if it has that, undoes it.
     dims: fn(&Target) -> bool,
@@ -320,20 +327,47 @@ const DRIVERS: &[Driver] = &[
     lianli::DRIVER,
 ];
 
-fn find_all(colls: &[HidColl]) -> Vec<(usize, Target)> {
+fn product_of(target: &Target) -> (u16, u16) {
+    (target.coll.vid, target.coll.pid)
+}
+
+fn plugged(target: &Target, colls: &[HidColl]) -> bool {
+    colls.iter().any(|c| c.path == target.coll.path)
+}
+
+/// The lights plugged in now; `before` are those of the last time.
+fn find_all(colls: &[HidColl], before: &[(usize, Target)]) -> Vec<(usize, Target)> {
     let mut found: Vec<(usize, Target)> = Vec::new();
     for (index, driver) in DRIVERS.iter().enumerate() {
+        // A device that does not answer its own driver just now is not handed to a later one.
+        let silent = |c: &HidColl| {
+            before.iter().any(|(d, t)| *d < index && t.current.is_none() && product_of(t) == (c.vid, c.pid) && plugged(t, colls))
+        };
         let free: Vec<HidColl> =
-            colls.iter().filter(|c| !found.iter().any(|(_, t)| (t.coll.vid, t.coll.pid) == (c.vid, c.pid))).cloned().collect();
+            colls.iter().filter(|c| !silent(c) && !found.iter().any(|(_, t)| product_of(t) == (c.vid, c.pid))).cloned().collect();
         for target in (driver.find)(&free) {
-            // A cable and a receiver of one device: one light.
-            if !found.iter().any(|(_, t)| t.key == target.key) {
-                found.push((index, target));
-            }
+            add(&mut found, index, target);
         }
     }
     sort(&mut found);
     found
+}
+
+/// Adds a light unless it is there: a cable and a receiver of one device are one light. Two equal
+/// hubs are two, told apart by a number.
+fn add(found: &mut Vec<(usize, Target)>, index: usize, mut target: Target) {
+    let numbered = |key: &str| key.strip_prefix(target.key.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("));
+    let same: Vec<&Target> = found.iter().map(|(_, t)| t).filter(|t| numbered(&t.key)).collect();
+    if !same.is_empty() {
+        let physical = physical_key(&target.coll);
+        if target.kind != Kind::Case || same.iter().any(|t| physical_key(&t.coll) == physical) {
+            return;
+        }
+        let number = format!(" ({})", same.len() + 1);
+        target.key.push_str(&number);
+        target.name.push_str(&number);
+    }
+    found.push((index, target));
 }
 
 /// Keyboards first, then mice, other devices and the case.
@@ -349,11 +383,11 @@ fn sort(targets: &mut [(usize, Target)]) {
 /// Lights seen before that did not answer now although their receiver is still plugged in: a
 /// sleeping mouse stays in the list, and is shown its look when it wakes up.
 fn asleep(before: Vec<(usize, Target)>, found: &[(usize, Target)], colls: &[HidColl]) -> Vec<(usize, Target)> {
-    let plugged = |target: &Target| colls.iter().any(|c| c.path == target.coll.path);
-    before
-        .into_iter()
-        .filter(|(driver, target)| DRIVERS[*driver].volatile && plugged(target) && !found.iter().any(|(_, t)| t.key == target.key))
-        .collect()
+    // Found under its own name, or by a driver that comes first.
+    let taken = |driver: usize, target: &Target| {
+        found.iter().any(|(d, t)| t.key == target.key || (*d < driver && product_of(t) == product_of(target)))
+    };
+    before.into_iter().filter(|(driver, target)| target.current.is_none() && plugged(target, colls) && !taken(*driver, target)).collect()
 }
 
 /// A light's key: by name, so that a device keeps its look on its cable, its receiver and any port.
@@ -363,10 +397,48 @@ fn key_of(vid: u16, name: &str) -> String {
 
 // ---- worker ------------------------------------------------------------------------------------
 
+/// The lights whose chosen looks are shown once more although they did not go away.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Again {
+    #[default]
+    No,
+    /// Those of these products (vendor, product), which were off or asleep.
+    Only(Vec<(u16, u16)>),
+    /// Every light: the PC slept.
+    All,
+}
+
+impl Again {
+    fn and(self, other: Again) -> Again {
+        match (self, other) {
+            (Again::All, _) | (_, Again::All) => Again::All,
+            (Again::No, other) => other,
+            (one, Again::No) => one,
+            (Again::Only(mut one), Again::Only(two)) => {
+                one.extend(two);
+                Again::Only(one)
+            }
+        }
+    }
+
+    fn includes(&self, (vid, pid): (u16, u16)) -> bool {
+        const LOGITECH: u16 = 0x046D;
+        match self {
+            Again::No => false,
+            Again::All => true,
+            // G HUB names a wireless device by another number than its receiver's.
+            Again::Only(products) => products.iter().any(|&(v, p)| v == vid && (p == pid || v == LOGITECH)),
+        }
+    }
+}
+
 pub enum Command {
-    /// Look for lights; with `again`, also show the chosen looks once more (after a sleep).
+    /// Something was plugged in or out: forgets the lights that are gone at this moment, so that
+    /// one that is back before the next look around counts as new. Opens no device.
+    Changed,
+    /// Look for lights.
     Scan {
-        again: bool,
+        again: Again,
     },
     Show {
         seq: u32,
@@ -426,10 +498,11 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
                 continue;
             };
             // Everything that queued up meanwhile: the newest look of each light counts.
-            let (mut scan, mut again, mut looks, mut settled) = (false, false, Looks::new(), false);
+            let (mut scan, mut again, mut looks, mut settled) = (false, Again::No, Looks::new(), false);
             for command in std::iter::once(first).chain(std::iter::from_fn(|| receive.try_recv().ok())) {
                 match command {
-                    Command::Scan { again: a } => (scan, again) = (true, again | a),
+                    Command::Changed => worker.forget_unplugged(),
+                    Command::Scan { again: a } => (scan, again) = (true, again.and(a)),
                     Command::Show { seq, looks: l, settled: s } => {
                         worker.seq = seq;
                         looks.extend(l);
@@ -438,7 +511,9 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
                 }
             }
             if scan {
-                worker.scan(again);
+                worker.scan(&again);
+                // Another program may have started meanwhile, or paint over what was shown again.
+                check = true;
             }
             if !looks.is_empty() {
                 worker.show(looks, settled);
@@ -458,24 +533,36 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
 }
 
 impl Worker {
-    fn scan(&mut self, again: bool) {
+    fn forget_unplugged(&mut self) {
+        let paths = hid::interface_paths();
+        self.targets.retain(|(_, target)| paths.contains(&target.coll.path));
+    }
+
+    fn scan(&mut self, again: &Again) {
         let colls = device::all_collections();
-        let found = find_all(&colls);
+        let found = find_all(&colls, &self.targets);
         let before = std::mem::replace(&mut self.targets, found);
-        let known: Vec<String> = before.iter().map(|(_, target)| target.key.clone()).collect();
+        // One that slept, or that another driver had, needs its look shown.
+        let known: Vec<(usize, String)> = before
+            .iter()
+            .filter(|(_, target)| self.notes.get(&target.key) != Some(&Note::Asleep))
+            .map(|(driver, target)| (*driver, target.key.clone()))
+            .collect();
         for (_, target) in &self.targets {
             // It answers, so it is awake.
             if self.notes.get(&target.key) == Some(&Note::Asleep) {
                 self.notes.remove(&target.key);
             }
         }
-        let mut looks = std::mem::take(&mut self.waiting);
+        let looks = std::mem::take(&mut self.waiting);
+        let mut lost = Looks::new();
         for (driver, target) in &self.targets {
-            if DRIVERS[*driver].volatile
-                && (again || !known.contains(&target.key))
+            let new = !known.contains(&(*driver, target.key.clone()));
+            if (new || again.includes(product_of(target)) || (DRIVERS[*driver].blind)(target))
+                && !looks.contains_key(&target.key)
                 && let Some(look) = self.chosen.get(&target.key).filter(|look| look.shown())
             {
-                looks.insert(target.key.clone(), *look);
+                lost.insert(target.key.clone(), *look);
             }
         }
         for (driver, target) in asleep(before, &self.targets, &colls) {
@@ -483,29 +570,46 @@ impl Worker {
             self.targets.push((driver, target));
         }
         sort(&mut self.targets);
-        if !looks.is_empty() {
-            self.show(looks, true);
+        self.show(looks, true);
+        for (key, look) in lost {
+            let driver = self.targets.iter().find(|(_, target)| target.key == key).map(|(driver, _)| &DRIVERS[*driver]);
+            if let Some(again) = driver.and_then(|driver| driver.again) {
+                self.put(Looks::from([(key, look)]), true, |_, target| again(target, &look));
+            }
         }
     }
 
     fn show(&mut self, looks: Looks, settled: bool) {
+        for (key, look) in looks {
+            self.put(Looks::from([(key, look)]), settled, |driver, target| (driver.show)(target, &look, settled));
+        }
+    }
+
+    fn put(&mut self, looks: Looks, settled: bool, run: impl Fn(&Driver, &Target) -> Shown) {
         for (key, look) in looks {
             self.chosen.insert(key.clone(), look);
             let Some((driver, target)) = self.targets.iter_mut().find(|(_, target)| target.key == key) else {
                 self.waiting.insert(key, look);
                 continue;
             };
-            let note = match (DRIVERS[*driver].show)(target, &look, settled) {
+            let driver = &DRIVERS[*driver];
+            let shown = run(driver, target);
+            let note = match shown {
                 Shown::Asleep => {
                     self.waiting.insert(key.clone(), look);
                     Note::Asleep
+                }
+                // Tried once more at the next look around.
+                Shown::Failed if settled && driver.again.is_some() => {
+                    self.waiting.insert(key.clone(), look);
+                    Note::None
                 }
                 Shown::Yes | Shown::Failed => {
                     self.waiting.remove(&key);
                     Note::None
                 }
             };
-            if target.current.is_some() {
+            if shown == Shown::Yes && target.current.is_some() {
                 target.current = Some(look);
             }
             self.notes.insert(key, note);
@@ -536,7 +640,7 @@ impl Worker {
                     // Off tells nothing about the look to come back to.
                     Some(now) if !now.on => Look { on: false, ..chosen.unwrap_or(now) },
                     Some(now) => now,
-                    None => chosen.unwrap_or(Look::UNTOUCHED),
+                    None => chosen.unwrap_or(Look { brightness: target.level.unwrap_or(100).clamp(1, 100), ..Look::UNTOUCHED }),
                 };
                 Light {
                     key: target.key.clone(),
@@ -648,6 +752,7 @@ mod tests {
             coll,
             data: Vec::new(),
             current,
+            level: None,
         };
         Worker { chosen: Looks::new(), targets: vec![(0, target)], notes: BTreeMap::new(), waiting: Looks::new(), seq: 3 }
     }
@@ -676,19 +781,62 @@ mod tests {
             target.coll.path = path.into();
             (driver, target)
         };
-        let windows = DRIVERS.iter().position(|driver| !driver.volatile).unwrap();
-        let before = vec![target(0, "sleeps"), target(0, "unplugged"), target(0, "awake"), target(windows, "kept by Windows")];
+        let mut windows = target(2, "kept by Windows");
+        windows.1.current = Some(Look::UNTOUCHED);
+        let before = vec![target(0, "sleeps"), target(0, "unplugged"), target(0, "awake"), windows];
         let colls: Vec<HidColl> =
             ["sleeps", "awake", "kept by Windows"].map(|path| HidColl { path: path.into(), ..HidColl::default() }).into();
         let left = asleep(before, &[target(0, "awake")], &colls);
         assert_eq!(left.iter().map(|(_, t)| t.key.as_str()).collect::<Vec<_>>(), ["light:sleeps"]);
+        // A driver that comes first has taken the product over: not listed twice.
+        let mut earlier = target(0, "another name");
+        earlier.1.coll.pid = 7;
+        let mut later = target(3, "sleeps");
+        later.1.coll.pid = 7;
+        assert!(asleep(vec![later], &[earlier], &colls).is_empty());
+    }
+
+    #[test]
+    fn equal_hubs_are_numbered_and_one_device_is_listed_once() {
+        let target = |path: &str, kind| {
+            let mut target = worker(None).targets.remove(0).1;
+            (target.key, target.name, target.kind) = ("light:hub".into(), "Hub".into(), kind);
+            target.coll.path = path.into();
+            target
+        };
+        let path = |n: u8| format!(r"\\?\hid#vid_0cf2&pid_a102&mi_01#7&{n}a2b3c4d&0&0000#{{4d1e55b2}}");
+        let mut found = Vec::new();
+        for n in [1, 2, 2, 3] {
+            add(&mut found, 0, target(&path(n), Kind::Case));
+        }
+        let names: Vec<_> = found.iter().map(|(_, t)| (t.key.as_str(), t.name.as_str())).collect();
+        assert_eq!(names, [("light:hub", "Hub"), ("light:hub (2)", "Hub (2)"), ("light:hub (3)", "Hub (3)")]);
+        // A mouse on its cable and on its receiver.
+        let mut found = Vec::new();
+        for n in [1, 2] {
+            add(&mut found, 0, target(&path(n), Kind::Device(DeviceKind::Mouse)));
+        }
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn looks_shown_again_add_up() {
+        let mouse = || Again::Only(vec![(0x1532, 0x00AB)]);
+        assert_eq!(Again::No.and(mouse()), mouse());
+        assert_eq!(mouse().and(Again::No), mouse());
+        assert_eq!(mouse().and(Again::All), Again::All);
+        let both = mouse().and(Again::Only(vec![(0x046D, 0x4099)]));
+        assert!(both.includes((0x1532, 0x00AB)) && !both.includes((0x1532, 0x028D)));
+        // G HUB's number for a wireless Logitech device is not its receiver's.
+        assert!(both.includes((0x046D, 0xC539)));
+        assert!(Again::All.includes((1, 2)) && !Again::No.includes((1, 2)));
     }
 
     /// Prints the lights of this PC; changes nothing.
     #[test]
     #[ignore]
     fn probe_lights() {
-        for (driver, target) in find_all(&device::all_collections()) {
+        for (driver, target) in find_all(&device::all_collections(), &[]) {
             println!(
                 "driver {driver}: {} | {} | {:?} | {:?} | {:02X?} | {:?}",
                 target.key, target.name, target.kind, target.effects, target.data, target.current

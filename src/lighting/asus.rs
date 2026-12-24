@@ -27,7 +27,8 @@ use crate::device::DeviceKind;
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
 
-pub(super) const DRIVER: Driver = Driver { find, show, holds: |_| true, volatile: true, dims: |_| false };
+pub(super) const DRIVER: Driver =
+    Driver { find, show, holds: |_| true, again: Some(|target, look| show(target, look, true)), blind: |_| false, dims: |_| false };
 
 const VID: u16 = 0x0B05;
 const REPORT_LEN: u16 = 65;
@@ -354,6 +355,7 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
             coll: c.clone(),
             data: Vec::new(),
             current: None,
+            level: None,
         });
     }
     found

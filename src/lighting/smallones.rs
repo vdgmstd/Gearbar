@@ -43,17 +43,37 @@ use crate::drivers::razer::{self, Answer};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::sleep_ms;
 
-pub(super) const MATRIX: Driver =
-    Driver { find: find_matrix, show: show_matrix, holds: |_| true, volatile: false, dims: |target| target.coll.pid != MAMBA_WIRELESS };
-pub(super) const KRAKEN: Driver = Driver { find: find_kraken, show: show_kraken, holds: |_| true, volatile: true, dims: |_| true };
-pub(super) const DART: Driver = Driver { find: find_dart, show: show_dart, holds: |_| true, volatile: true, dims: |_| false };
+pub(super) const MATRIX: Driver = Driver {
+    find: find_matrix,
+    show: show_matrix,
+    holds: |_| true,
+    again: Some(show_matrix_level),
+    blind: |_| false,
+    dims: |target| target.coll.pid != MAMBA_WIRELESS,
+};
+pub(super) const KRAKEN: Driver = Driver {
+    find: find_kraken,
+    show: show_kraken,
+    holds: |_| true,
+    again: Some(|target, look| show_kraken(target, look, true)),
+    blind: |_| false,
+    dims: |_| true,
+};
+pub(super) const DART: Driver = Driver {
+    find: find_dart,
+    show: show_dart,
+    holds: |_| true,
+    again: Some(|target, look| show_dart(target, look, true)),
+    blind: |target| matches!(target.coll.pid, 0x16E1 | 0x068E),
+    dims: |_| false,
+};
 
 const RAZER: u16 = 0x1532;
 
 fn target(c: &HidColl, model: &str, kind: DeviceKind, effects: Vec<Effect>, data: Vec<u8>) -> Target {
     let product = hid::product_string(c);
     let name = if product.is_empty() { model.to_string() } else { razer::clean_name(product) };
-    Target { key: key_of(c.vid, &name), name, kind: Kind::Device(kind), effects, coll: c.clone(), data, current: None }
+    Target { key: key_of(c.vid, &name), name, kind: Kind::Device(kind), effects, coll: c.clone(), data, current: None, level: None }
 }
 
 fn add(found: &mut Vec<Target>, target: Target) {
@@ -176,6 +196,16 @@ fn show_matrix(target: &Target, look: &Look, settled: bool) -> Shown {
         }
     }
     Shown::Yes
+}
+
+/// Only the brightness is surely lost without power, and off is one: nothing that might be saved is
+/// written without the user.
+fn show_matrix_level(target: &Target, look: &Look) -> Shown {
+    if target.coll.pid == MAMBA_WIRELESS {
+        return Shown::Yes;
+    }
+    // A look that is on writes its effect too, "Device" none.
+    show_matrix(target, &Look { effect: Effect::Device, ..*look }, true)
 }
 
 // ---- Razer Kraken V3 ---------------------------------------------------------------------------
@@ -364,8 +394,16 @@ mod tests {
     fn a_dragged_slider_does_not_reach_the_matrix() {
         // No collection and no data: anything but the early return fails.
         let coll = HidColl::default();
-        let target =
-            Target { key: String::new(), name: String::new(), kind: Kind::Case, effects: vec![], coll, data: vec![], current: None };
+        let target = Target {
+            key: String::new(),
+            name: String::new(),
+            kind: Kind::Case,
+            effects: vec![],
+            coll,
+            data: vec![],
+            current: None,
+            level: None,
+        };
         assert_eq!((show_matrix(&target, &RED, false), show_matrix(&target, &RED, true)), (Shown::Yes, Shown::Failed));
     }
 

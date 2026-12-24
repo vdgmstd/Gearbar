@@ -269,6 +269,20 @@ fn output_under_pointer(factory: &mut Option<IDXGIFactory1>) -> Option<IDXGIOutp
     None
 }
 
+/// Brings `window`'s animation to its end now.
+pub fn finish(window: HWND) {
+    let running = RUNNING.with(|running| {
+        let mut running = running.borrow_mut();
+        running.iter().position(|animation| animation.window == window).map(|index| running.remove(index))
+    });
+    if let Some(mut animation) = running {
+        (animation.frame)(1.0);
+        if let Some(done) = animation.done.take() {
+            done();
+        }
+    }
+}
+
 /// Stop `window`'s animation where it is (its `done` does not run).
 pub fn cancel(window: HWND) {
     RUNNING.with(|running| running.borrow_mut().retain(|animation| animation.window != window));

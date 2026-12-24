@@ -33,11 +33,20 @@
 //! kraken2.py, kraken3.py), liquidtux (GPL-2.0-or-later, nzxt-grid3.c, nzxt-kraken2.c) and
 //! SignalRGB's plugins (no licence); implemented here from those facts.
 use super::{Driver, Effect, Kind, Look, Shown, Target, key_of};
+use crate::drivers::logitech::physical_key;
 use crate::hid::{self, HidColl, HidDev};
 
-pub(super) const DRIVER: Driver = Driver { find: |colls| find(colls, true), show, holds: |_| true, volatile: true, dims: |_| false };
+pub(super) const DRIVER: Driver = Driver {
+    find: |colls| find(colls, true),
+    show,
+    holds: |_| true,
+    again: Some(|target, look| show(target, look, true)),
+    blind: |_| false,
+    dims: |_| false,
+};
 /// Cooler Master Gen 1, which keeps its look without power.
-pub(super) const SAVING: Driver = Driver { find: |colls| find(colls, false), show, holds: |_| true, volatile: false, dims: |_| false };
+pub(super) const SAVING: Driver =
+    Driver { find: |colls| find(colls, false), show, holds: |_| true, again: None, blind: |_| false, dims: |_| false };
 
 const NZXT: u16 = 0x1E71;
 const COOLER_MASTER: u16 = 0x2516;
@@ -291,7 +300,7 @@ fn find(colls: &[HidColl], volatile: bool) -> Vec<Target> {
         let Some((family, fallback)) = model(c).filter(|(family, _)| (*family != Family::Gen1) == volatile) else { continue };
         let name = name_of(hid::product_string(c), fallback);
         let key = key_of(c.vid, &name);
-        if found.iter().any(|target| target.key == key) {
+        if found.iter().any(|target| target.key == key && physical_key(&target.coll) == physical_key(c)) {
             continue;
         }
         let Some(data) = identify(c, family) else { continue };
@@ -299,7 +308,7 @@ fn find(colls: &[HidColl], volatile: bool) -> Vec<Target> {
             Family::Channels(_) => vec![Effect::Solid],
             _ => vec![Effect::Solid, Effect::Breathing, Effect::Rainbow],
         };
-        found.push(Target { key, name, kind: Kind::Case, effects, coll: c.clone(), data, current: None });
+        found.push(Target { key, name, kind: Kind::Case, effects, coll: c.clone(), data, current: None, level: None });
     }
     found
 }
@@ -556,10 +565,11 @@ mod tests {
             coll,
             data: Vec::new(),
             current: None,
+            level: None,
         };
         assert_eq!(show(&target, &RED, false), Shown::Yes);
         assert_eq!(show(&target, &with(Effect::Device), true), Shown::Yes);
-        const { assert!(DRIVER.volatile && !SAVING.volatile) };
+        const { assert!(DRIVER.again.is_some() && SAVING.again.is_none()) };
     }
 
     #[test]

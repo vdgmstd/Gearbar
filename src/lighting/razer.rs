@@ -19,8 +19,10 @@
 use super::{Driver, Effect, Kind, Look, Shown, Target, key_of};
 use crate::drivers::razer::{self, Answer};
 use crate::hid::{self, HidColl, HidDev};
+use crate::util::Deadline;
 
-pub(super) const DRIVER: Driver = Driver { find, show, holds, volatile: true, dims: |_| true };
+pub(super) const DRIVER: Driver =
+    Driver { find, show, holds, again: Some(|target, look| show(target, look, true)), blind: |_| false, dims: |_| true };
 
 const VID: u16 = 0x1532;
 const SAVED_NOT: u8 = 0x00;
@@ -64,6 +66,11 @@ fn ask(d: &HidDev, tid: u8, id: u8, size: u8, args: &[u8]) -> (Answer, Vec<u8>) 
     razer::lighting(d, tid, 0x0F, id, size, args)
 }
 
+/// A 0-255 brightness in percent, at least 1.
+fn percent(level: u8) -> u8 {
+    ((u32::from(level) * 100 + 127) / 255).max(1) as u8
+}
+
 /// LED ids of a region list.
 fn regions(reply: &[u8]) -> Vec<u8> {
     let mut leds: Vec<u8> = reply.as_chunks::<5>().0.iter().map(|record| record[0]).take_while(|&led| led != 0).collect();
@@ -105,10 +112,13 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
                 .filter(|(id, _)| known.iter().all(|effects| effects.contains(id)))
                 .map(|(_, effect)| effect),
         );
+        // Its own brightness, to come back to after off.
+        let (answer, reply) = ask(&d, tid, 0x84, 3, &[SAVED_NOT, leds[0], 0]);
+        let level = reply.get(2).filter(|&&level| answer == Answer::Ok && level > 0).map(|&level| percent(level));
         let mut data = vec![tid];
         data.extend(leds);
         let kind = Kind::Device(razer::kind(colls, VID, c.pid, &name));
-        found.push(Target { key, name, kind, effects, coll: c.clone(), data, current: None });
+        found.push(Target { key, name, kind, effects, coll: c.clone(), data, current: None, level });
     }
     found
 }
@@ -117,6 +127,8 @@ fn show(target: &Target, look: &Look, _settled: bool) -> Shown {
     let Some(d) = HidDev::open_feature_only(&target.coll) else { return Shown::Failed };
     let (tid, leds) = (target.data[0], &target.data[1..]);
     let mut shown = Shown::Yes;
+    // Silent commands take a third of a second each: a few are enough.
+    let end = Deadline::in_ms(600);
     for &led in leds {
         let mut send = |id: u8, args: &[u8]| match ask(&d, tid, id, args.len() as u8, args).0 {
             Answer::Ok => true,
@@ -126,7 +138,7 @@ fn show(target: &Target, look: &Look, _settled: bool) -> Shown {
             }
             Answer::No => {
                 shown = Shown::Failed;
-                true
+                !end.passed()
             }
         };
         if look.on && look.effect != Effect::Device && !send(0x02, &effect_args(led, look)) {
@@ -162,6 +174,14 @@ mod tests {
         keyboard.resize(80, 0);
         assert_eq!(regions(&keyboard), [0x05]);
         assert!(regions(&[0; 80]).is_empty());
+    }
+
+    #[test]
+    fn levels_in_percent() {
+        assert_eq!([0x01, 0x03, 0x66, 0x80, 0xFF].map(percent), [1, 1, 40, 50, 100]);
+        for level in 1..=100 {
+            assert_eq!(percent(Look { brightness: level, ..RED }.level(255)), level);
+        }
     }
 
     #[test]
