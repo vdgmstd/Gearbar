@@ -43,10 +43,11 @@ pub(super) const DRIVER: Driver = Driver {
     again: Some(|target, look| show(target, look, true)),
     blind: |_| false,
     dims: |_| false,
+    open: None,
 };
 /// Cooler Master Gen 1, which keeps its look without power.
 pub(super) const SAVING: Driver =
-    Driver { find: |colls| find(colls, false), show, holds: |_| true, again: None, blind: |_| false, dims: |_| false };
+    Driver { find: |colls| find(colls, false), show, holds: |_| true, again: None, blind: |_| false, dims: |_| false, open: None };
 
 const NZXT: u16 = 0x1E71;
 const COOLER_MASTER: u16 = 0x2516;

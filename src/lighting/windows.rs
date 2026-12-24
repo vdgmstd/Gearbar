@@ -14,14 +14,28 @@
 //!       UseSystemAccentColor    1: the accent colour instead of Color
 //!       Brightness              0-100
 //!
+//! The effects GearBar draws go to the lamps directly, with the standard's own feature reports
+//! (HID usage tables, HUTRR84; report IDs differ and are looked up by usage). Windows leaves a
+//! device alone whose AmbientLightingEnabled is 0. Nothing of it is kept by the device.
+//!
+//!   02 attributes      [1] lamps, u16; [3] width, [7] height, [11] depth, [19] least interval in us
+//!   20 lamp request    [1] lamp, u16: the next response is about this one, then the ones after it
+//!   22 lamp response   [1] lamp, u16; [3] x, [7] y
+//!   50 multi update    [1] lamps in it, 1-8; [2] 1: show; [3] their numbers, u16; [19] R G B I each
+//!   70 control         [1] 0: the program sets the lamps; 1: the device does
+//!
 //! Checked on a Gigabyte B850M EAGLE WIFI7 (048D:5711).
+use std::time::Duration;
+
+use super::scenes::{self, Lamp};
+use super::stage::Painter;
 use super::{Driver, Effect, Kind, Look, Shown, Target, key_of};
 use crate::device::DeviceKind;
 use crate::drivers::razer::clean_name;
-use crate::hid::{self, HidColl};
+use crate::hid::{self, HidColl, HidDev};
 use crate::util::{guess_kind, motherboard_name, reg_get_dword, reg_set_dword};
 
-pub(super) const DRIVER: Driver = Driver { find, show, holds: |_| true, again: None, blind: |_| false, dims: |_| false };
+pub(super) const DRIVER: Driver = Driver { find, show, holds: |_| true, again: None, blind: |_| false, dims: |_| false, open: Some(open) };
 
 const ROOT: &str = "Software\\Microsoft\\Lighting";
 const ACCENT: &str = "Software\\Microsoft\\Windows\\DWM";
@@ -139,13 +153,18 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
                 DeviceKind::Other | DeviceKind::Gamepad => Kind::Case,
                 known => Kind::Device(known),
             };
+            let mut effects = vec![Effect::Solid, Effect::Breathing, Effect::Rainbow, Effect::Device];
+            let reports = Reports::of(c);
+            if reports.is_some() {
+                effects.extend(Effect::DRAWN);
+            }
             Some(Target {
                 key: key_of(c.vid, &name),
                 name,
                 kind,
-                effects: vec![Effect::Solid, Effect::Breathing, Effect::Rainbow, Effect::Device],
+                effects,
                 coll: c.clone(),
-                data: Vec::new(),
+                data: reports.map_or(Vec::new(), |r| vec![r.attributes, r.request, r.response, r.update, r.control]),
                 current: Some(current),
                 level: None,
             })
@@ -158,6 +177,152 @@ fn show(target: &Target, look: &Look, _settled: bool) -> Shown {
     let Some(now) = stored(&subkey) else { return Shown::Failed };
     let written = changes(now, look).into_iter().all(|(name, value)| reg_set_dword(&subkey, name, value));
     if written { Shown::Yes } else { Shown::Failed }
+}
+
+// ---- single lamps ------------------------------------------------------------------------------
+
+/// The report IDs of a lamp array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reports {
+    attributes: u8,
+    request: u8,
+    response: u8,
+    update: u8,
+    control: u8,
+}
+
+/// Lamps in one update report, and its size.
+const LAMPS: usize = 8;
+const UPDATE_LEN: usize = 51;
+/// More than any real device has.
+const MAX_LAMPS: u16 = 1024;
+
+impl Reports {
+    fn of(c: &HidColl) -> Option<Reports> {
+        // The largest report of the standard's layout; anything else is laid out another way.
+        if usize::from(c.feat_len()) != UPDATE_LEN {
+            return None;
+        }
+        Reports::among(&hid::feature_reports(c))
+    }
+
+    fn among(reports: &[(u16, u8)]) -> Option<Reports> {
+        let id = |usage: u16| reports.iter().find(|(u, _)| *u == usage).map(|(_, id)| *id);
+        Some(Reports { attributes: id(0x02)?, request: id(0x20)?, response: id(0x22)?, update: id(0x50)?, control: id(0x70)? })
+    }
+}
+
+fn word(report: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([report[at], report[at + 1], report[at + 2], report[at + 3]])
+}
+
+struct Array {
+    device: HidDev,
+    reports: Reports,
+    lamps: Vec<Lamp>,
+    pace: Duration,
+    /// The colours shown, and how many pictures were sent whole: the first after taking over can
+    /// get lost.
+    shown: Vec<[u8; 3]>,
+    whole: u8,
+}
+
+fn open(target: &Target) -> Option<Box<dyn Painter>> {
+    let &[attributes, request, response, update, control] = &target.data[..] else { return None };
+    let reports = Reports { attributes, request, response, update, control };
+    let device = HidDev::open_feature_only(&target.coll)?;
+    let about = device.get_feature(attributes)?;
+    let count = u16::from_le_bytes([about[1], about[2]]);
+    if !(1..=MAX_LAMPS).contains(&count) {
+        return None;
+    }
+    let lamps = places(&device, &reports, count, scenes::place(target.kind));
+    // Windows lets go first, or both would draw.
+    let subkey = settings_of(&target.coll.path);
+    if stored(&subkey)?.enabled != 0 {
+        if !reg_set_dword(&subkey, "AmbientLightingEnabled", 0) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if !device.set_feature_strict(&[control, 0]) {
+        return None;
+    }
+    // Devices lose what comes sooner.
+    std::thread::sleep(Duration::from_millis(80));
+    // Three milliseconds a report; some devices claim to be faster than they are.
+    let sending = Duration::from_millis(4 * u64::from(count).div_ceil(LAMPS as u64));
+    let pace = Duration::from_micros(u64::from(word(&about, 19)).min(200_000)).max(Duration::from_millis(40)).max(sending * 3 / 2);
+    Some(Box::new(Array { device, reports, lamps, pace, shown: Vec::new(), whole: 0 }))
+}
+
+/// Where the lamps are on the desk, from what the device tells about each; evenly spread if it
+/// does not.
+fn places(device: &HidDev, reports: &Reports, count: u16, (left, width): (f64, f64)) -> Vec<Lamp> {
+    let spread = |i: u16| Lamp { x: left + width * (f64::from(i) + 0.5) / f64::from(count), y: scenes::MIDDLE };
+    let mut lamps: Vec<Lamp> = (0..count).map(spread).collect();
+    if count == 1 || !device.set_feature_strict(&[reports.request, 0, 0]) {
+        return lamps;
+    }
+    let mut told: Vec<Option<(f64, f64)>> = vec![None; usize::from(count)];
+    for _ in 0..count {
+        let Some(lamp) = device.get_feature(reports.response) else { return lamps };
+        let index = usize::from(u16::from_le_bytes([lamp[1], lamp[2]]));
+        let Some(place) = told.get_mut(index) else { return lamps };
+        *place = Some((f64::from(word(&lamp, 3) as i32), f64::from(word(&lamp, 7) as i32)));
+    }
+    let Some(told) = told.into_iter().collect::<Option<Vec<(f64, f64)>>>() else { return lamps };
+    let range = |values: &dyn Fn(&(f64, f64)) -> f64| {
+        told.iter().map(values).fold((f64::MAX, f64::MIN), |(low, high), v| (low.min(v), high.max(v)))
+    };
+    let (x, y) = (range(&|p| p.0), range(&|p| p.1));
+    let part = |v: f64, (low, high): (f64, f64)| if high > low { (v - low) / (high - low) } else { 0.5 };
+    for (lamp, place) in lamps.iter_mut().zip(&told) {
+        *lamp = Lamp { x: left + width * part(place.0, x), y: 0.5 * part(place.1, y) };
+    }
+    lamps
+}
+
+/// Update reports for the lamps `changed`; the last one shows them all.
+fn updates(id: u8, colours: &[[u8; 3]], changed: &[u16]) -> Vec<Vec<u8>> {
+    let last = changed.len().div_ceil(LAMPS);
+    let report = |(i, lamps): (usize, &[u16])| {
+        let mut report = vec![0u8; UPDATE_LEN];
+        (report[0], report[1], report[2]) = (id, lamps.len() as u8, u8::from(i + 1 == last));
+        for (slot, &lamp) in lamps.iter().enumerate() {
+            report[3 + 2 * slot..][..2].copy_from_slice(&lamp.to_le_bytes());
+            let [r, g, b] = colours[usize::from(lamp)];
+            report[19 + 4 * slot..][..4].copy_from_slice(&[r, g, b, 0xFF]);
+        }
+        report
+    };
+    changed.chunks(LAMPS).enumerate().map(report).collect()
+}
+
+impl Painter for Array {
+    fn lamps(&self) -> &[Lamp] {
+        &self.lamps
+    }
+
+    fn pace(&self) -> Duration {
+        self.pace
+    }
+
+    fn paint(&mut self, colours: &[[u8; 3]], look: &Look) -> Shown {
+        let level = u32::from(look.level(100));
+        let colours: Vec<[u8; 3]> = colours.iter().map(|rgb| rgb.map(|c| ((u32::from(c) * level + 50) / 100) as u8)).collect();
+        // An unchanged picture comes when the light may have lost it: then it is sent whole too.
+        let whole = self.whole < 3 || self.shown.len() != colours.len() || self.shown == colours;
+        let changed: Vec<u16> = (0..colours.len()).filter(|&i| whole || self.shown[i] != colours[i]).map(|i| i as u16).collect();
+        self.whole = if whole { (self.whole + 1).min(3) } else { self.whole };
+        let sent = updates(self.reports.update, &colours, &changed).iter().all(|report| self.device.set_feature_strict(report));
+        self.shown = colours;
+        if sent { Shown::Yes } else { Shown::Failed }
+    }
+
+    fn leave(&mut self) {
+        self.device.set_feature_strict(&[self.reports.control, 1]);
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +372,28 @@ mod tests {
         // Its own lighting, switched off here and on again: Windows' brightness comes back too.
         let off = Stored { enabled: 1, brightness: 0, ..OWN };
         assert_eq!(changes(off, &look_of(OWN)), [("AmbientLightingEnabled", 0), ("Brightness", 100)]);
+    }
+
+    #[test]
+    fn reports_are_found_by_usage() {
+        let list = [(0x01, 9), (0x02, 1), (0x20, 2), (0x22, 3), (0x50, 0x84), (0x60, 5), (0x70, 6)];
+        let ids = Reports { attributes: 1, request: 2, response: 3, update: 0x84, control: 6 };
+        assert_eq!((Reports::among(&list), Reports::among(&list[..5])), (Some(ids), None));
+    }
+
+    #[test]
+    fn updates_name_their_lamps() {
+        let colours: Vec<[u8; 3]> = (0..300u16).map(|i| [i as u8, 1, 2]).collect();
+        let one = updates(4, &colours[..1], &[0]);
+        assert_eq!(
+            (one.len(), one[0].len(), &one[0][..5], &one[0][19..27]),
+            (1, 51, &[4, 1, 1, 0, 0][..], &[0, 1, 2, 255, 0, 0, 0, 0][..])
+        );
+        let changed: Vec<u16> = (290..300).collect();
+        let two = updates(4, &colours, &changed);
+        assert_eq!((two.len(), &two[0][..5], &two[1][..7]), (2, &[4, 8, 0, 0x22, 1][..], &[4, 2, 1, 0x2A, 1, 0x2B, 1][..]));
+        assert_eq!(&two[1][19..27], [0x2A, 1, 2, 255, 0x2B, 1, 2, 255]);
+        assert!(updates(4, &colours, &[]).is_empty());
     }
 
     #[test]

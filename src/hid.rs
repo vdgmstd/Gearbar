@@ -12,9 +12,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
-    HidD_GetInputReport, HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature, HidD_SetOutputReport,
-    HidP_GetCaps, PHIDP_PREPARSED_DATA,
+    HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_VALUE_CAPS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature,
+    HidD_GetHidGuid, HidD_GetInputReport, HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature,
+    HidD_SetOutputReport, HidP_Feature, HidP_GetCaps, HidP_GetValueCaps, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
@@ -157,6 +157,27 @@ pub fn enum_hid() -> Vec<HidColl> {
         let _ = SetupDiDestroyDeviceInfoList(di);
     }
     out
+}
+
+/// The feature reports of a collection as (the usage of the group they hold, report ID).
+pub fn feature_reports(c: &HidColl) -> Vec<(u16, u8)> {
+    let mut found = Vec::new();
+    unsafe {
+        let Some(h) = open_raw(&c.path, 0, false) else { return found };
+        let mut pp = PHIDP_PREPARSED_DATA::default();
+        if HidD_GetPreparsedData(h, &mut pp) {
+            let mut count = c.n_feature_value_caps;
+            let mut caps = vec![HIDP_VALUE_CAPS::default(); count as usize];
+            if count > 0 && HidP_GetValueCaps(HidP_Feature, caps.as_mut_ptr(), &mut count, pp).is_ok() {
+                found.extend(caps.iter().take(count as usize).map(|cap| (cap.LinkUsage, cap.ReportID)));
+            }
+            let _ = HidD_FreePreparsedData(pp);
+        }
+        let _ = CloseHandle(h);
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// An open HID collection. Closed on drop.

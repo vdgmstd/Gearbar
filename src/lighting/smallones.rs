@@ -50,6 +50,7 @@ pub(super) const MATRIX: Driver = Driver {
     again: Some(show_matrix_level),
     blind: |_| false,
     dims: |target| target.coll.pid != MAMBA_WIRELESS,
+    open: None,
 };
 pub(super) const KRAKEN: Driver = Driver {
     find: find_kraken,
@@ -58,6 +59,7 @@ pub(super) const KRAKEN: Driver = Driver {
     again: Some(|target, look| show_kraken(target, look, true)),
     blind: |_| false,
     dims: |_| true,
+    open: None,
 };
 pub(super) const DART: Driver = Driver {
     find: find_dart,
@@ -66,6 +68,7 @@ pub(super) const DART: Driver = Driver {
     again: Some(|target, look| show_dart(target, look, true)),
     blind: |target| matches!(target.coll.pid, 0x16E1 | 0x068E),
     dims: |_| false,
+    open: None,
 };
 
 const RAZER: u16 = 0x1532;
@@ -164,7 +167,7 @@ fn matrix_effect(effect: Effect, [r, g, b]: [u8; 3]) -> Option<Vec<u8>> {
         Effect::Solid => Some(vec![6, r, g, b]),
         Effect::Breathing => Some(vec![3, 1, r, g, b, 0, 0, 0]),
         Effect::Rainbow => Some(vec![4]),
-        Effect::Device => None,
+        _ => None,
     }
 }
 
@@ -264,7 +267,7 @@ fn kraken_packets(leds: u8, look: &Look) -> Vec<Vec<u8>> {
         }
         Effect::Breathing => vec![vec![0x40, 1, 1, 0, 1, 1, r, g, b], brightness],
         Effect::Rainbow => vec![vec![0x40, 1, 0, 0x0F, 3], brightness],
-        Effect::Device => vec![brightness],
+        _ => vec![brightness],
     }
 }
 
@@ -303,7 +306,7 @@ fn dart_packets(look: &Look) -> Vec<Vec<u8>> {
         Effect::Breathing => (&[0, 0x10], 0x20, 0x32),
         Effect::Rainbow => (&[0x20], 0x12, 0x32),
         // Every packet carries a colour: there is no way to give the light back.
-        Effect::Device => (&[], 0, 0),
+        _ => (&[], 0, 0),
     };
     let [r, g, b] = look.rgb();
     leds.iter().map(|&led| vec![0, 0xD2, led, mode, 8, r, g, b, r, g, b, look.level(100), speed]).collect()

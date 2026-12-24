@@ -8,6 +8,8 @@
 //!          [00 LED 02 01 00 01 R G B]               breathing
 //!          [00 LED 03 00 00 00]                     spectrum
 //!   0F 04  [00 LED level]                           brightness, 0-FF
+//!   0F 03  [00 00 row first last R G B ...]         colours of single lamps (`scenes`)
+//!   0F 02  [00 00 08 00 ...]                        shows them
 //!
 //! args[0] = 00 is the volatile slot. The saved one (01) is never written, and neither is effect 00
 //! ("none"): after it a Basilisk V3 was missing from Windows until it was plugged in again
@@ -16,13 +18,17 @@
 //! Facts from OpenRazer (GPL-2.0+, driver/razerchromacommon.c) and OpenRGB (GPL-2.0+,
 //! RazerController.cpp); implemented here from those facts. Checked on a BlackWidow V4 Pro and a
 //! Basilisk V3 Pro on its receiver.
+use std::time::{Duration, Instant};
+
+use super::scenes::{self, Lamp};
+use super::stage::Painter;
 use super::{Driver, Effect, Kind, Look, Shown, Target, key_of};
 use crate::drivers::razer::{self, Answer};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
 
 pub(super) const DRIVER: Driver =
-    Driver { find, show, holds, again: Some(|target, look| show(target, look, true)), blind: |_| false, dims: |_| true };
+    Driver { find, show, holds, again: Some(|target, look| show(target, look, true)), blind: |_| false, dims: |_| true, open: Some(open) };
 
 const VID: u16 = 0x1532;
 const SAVED_NOT: u8 = 0x00;
@@ -78,6 +84,118 @@ fn regions(reply: &[u8]) -> Vec<u8> {
     leds
 }
 
+/// Rows and columns of the picture a device takes: a keyboard's own, or one row with the lamps of
+/// all regions. (0, 0): not known.
+fn picture_size(reply: &[u8]) -> (u8, u8) {
+    let regions = || reply.as_chunks::<5>().0.iter().take_while(|record| record[0] != 0);
+    let (rows, columns) = match regions().max_by_key(|record| record[3]) {
+        Some(record) if record[3] > 1 => (u32::from(record[3]), u32::from(record[4])),
+        _ => (1, regions().map(|record| u32::from(record[4])).sum()),
+    };
+    if (1..=12).contains(&rows) && (1..=MAX_COLUMNS).contains(&columns) { (rows as u8, columns as u8) } else { (0, 0) }
+}
+
+/// What fits into one command.
+const MAX_COLUMNS: u32 = 25;
+
+/// The colours of one row, from its first lamp.
+fn row_args(row: u8, colours: &[[u8; 3]]) -> Vec<u8> {
+    [SAVED_NOT, 0, row, 0, colours.len() as u8 - 1].into_iter().chain(colours.iter().flatten().copied()).collect()
+}
+
+/// Shows the rows sent.
+const SHOW_ROWS: [u8; 12] = [SAVED_NOT, 0, CUSTOM, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Like `allowed`, for pictures: single colours in volatile memory, and showing them.
+fn allowed_in_picture(id: u8, args: &[u8]) -> bool {
+    match id {
+        0x02 => args == SHOW_ROWS,
+        0x03 => {
+            args.len() > 5
+                && args.len() <= 80
+                && args[..2] == [SAVED_NOT, 0]
+                && args[3] == 0
+                && args.len() == 5 + 3 * (usize::from(args[4]) + 1)
+        }
+        _ => false,
+    }
+}
+
+const BLACKWIDOW_V4_PRO: u16 = 0x028D;
+
+/// Where a lamp of the picture is on the desk.
+fn lamp(pid: u16, kind: Kind, (rows, columns): (u8, u8), row: u8, column: u8) -> Lamp {
+    let (left, width) = scenes::place(kind);
+    let along = |i: u8, count: u8| (f64::from(i) + 0.5) / f64::from(count.max(1));
+    let (x, y) = match (pid, row, column) {
+        // Its glow left and right, from the back to the front, and the wrist rest (OpenRGB's map).
+        (BLACKWIDOW_V4_PRO, 6, 0..=8) => (0.0, 0.5 * along(column, 9)),
+        (BLACKWIDOW_V4_PRO, 6, 9..=17) => (1.0, 0.5 * along(column - 9, 9)),
+        (BLACKWIDOW_V4_PRO, 7, _) => (along(column.min(19), 20), 0.5),
+        (BLACKWIDOW_V4_PRO, ..) => (along(column, 23).min(1.0), 0.08 * f64::from(row)),
+        _ if rows > 1 => (along(column, columns), 0.5 * f64::from(row) / f64::from(rows - 1)),
+        _ => (along(column, columns), scenes::MIDDLE),
+    };
+    Lamp { x: left + width * x, y }
+}
+
+/// How often a sleeping device is noticed, and its brightness sent once more.
+const LOOK_AFTER: Duration = Duration::from_secs(3);
+
+struct Picture {
+    device: HidDev,
+    tid: u8,
+    leds: Vec<u8>,
+    columns: usize,
+    lamps: Vec<Lamp>,
+    /// The brightness last taken, and when.
+    level: Option<(u8, Instant)>,
+}
+
+impl Painter for Picture {
+    fn lamps(&self) -> &[Lamp] {
+        &self.lamps
+    }
+
+    fn pace(&self) -> Duration {
+        // A mouse gets its pictures by radio, and has few lamps.
+        Duration::from_millis(if self.lamps.len() > self.columns { 45 } else { 80 })
+    }
+
+    fn paint(&mut self, colours: &[[u8; 3]], look: &Look) -> Shown {
+        let level = look.level(255);
+        if self.level.is_none_or(|(sent, at)| sent != level || at.elapsed() > LOOK_AFTER) {
+            for &led in &self.leds {
+                match ask(&self.device, self.tid, 0x04, 3, &[SAVED_NOT, led, level]).0 {
+                    Answer::Ok => {}
+                    Answer::Asleep => return Shown::Asleep,
+                    Answer::No => return Shown::Failed,
+                }
+            }
+            self.level = Some((level, Instant::now()));
+        }
+        let mut commands: Vec<(u8, Vec<u8>)> =
+            colours.chunks(self.columns).enumerate().map(|(row, colours)| (0x03, row_args(row as u8, colours))).collect();
+        commands.push((0x02, SHOW_ROWS.to_vec()));
+        // A receiver drops what comes while it still passes something on.
+        let pause = if commands.len() > 2 { 1 } else { 8 };
+        let safe = commands.iter().all(|(id, args)| allowed_in_picture(*id, args));
+        if safe && razer::lighting_stream(&self.device, self.tid, &commands, pause) { Shown::Yes } else { Shown::Failed }
+    }
+}
+
+fn open(target: &Target) -> Option<Box<dyn Painter>> {
+    let &[tid, rows, columns, ref leds @ ..] = &target.data[..] else { return None };
+    if rows == 0 || columns == 0 {
+        return None;
+    }
+    let device = HidDev::open_feature_only(&target.coll)?;
+    let lamps = (0..rows)
+        .flat_map(|row| (0..columns).map(move |column| lamp(target.coll.pid, target.kind, (rows, columns), row, column)))
+        .collect();
+    Some(Box::new(Picture { device, tid, leds: leds.to_vec(), columns: usize::from(columns), lamps, level: None }))
+}
+
 fn effect_args(led: u8, look: &Look) -> Vec<u8> {
     let [r, g, b] = look.rgb();
     match look.effect {
@@ -112,10 +230,15 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
                 .filter(|(id, _)| known.iter().all(|effects| effects.contains(id)))
                 .map(|(_, effect)| effect),
         );
+        // Single colours: only with a picture whose size is known.
+        let size = if known.iter().all(|effects| effects.contains(&CUSTOM)) { picture_size(&reply) } else { (0, 0) };
+        if size != (0, 0) {
+            effects.extend(Effect::DRAWN);
+        }
         // Its own brightness, to come back to after off.
         let (answer, reply) = ask(&d, tid, 0x84, 3, &[SAVED_NOT, leds[0], 0]);
         let level = reply.get(2).filter(|&&level| answer == Answer::Ok && level > 0).map(|&level| percent(level));
-        let mut data = vec![tid];
+        let mut data = vec![tid, size.0, size.1];
         data.extend(leds);
         let kind = Kind::Device(razer::kind(colls, VID, c.pid, &name));
         found.push(Target { key, name, kind, effects, coll: c.clone(), data, current: None, level });
@@ -125,7 +248,7 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
 
 fn show(target: &Target, look: &Look, _settled: bool) -> Shown {
     let Some(d) = HidDev::open_feature_only(&target.coll) else { return Shown::Failed };
-    let (tid, leds) = (target.data[0], &target.data[1..]);
+    let (tid, leds) = (target.data[0], &target.data[3..]);
     let mut shown = Shown::Yes;
     // Silent commands take a third of a second each: a few are enough.
     let end = Deadline::in_ms(600);
@@ -153,7 +276,7 @@ fn show(target: &Target, look: &Look, _settled: bool) -> Shown {
 
 fn holds(target: &Target) -> bool {
     let Some(d) = HidDev::open_feature_only(&target.coll) else { return true };
-    match ask(&d, target.data[0], 0x82, 0x0C, &[SAVED_NOT, target.data[1]]) {
+    match ask(&d, target.data[0], 0x82, 0x0C, &[SAVED_NOT, target.data[3]]) {
         (Answer::Ok, reply) => reply[2] != CUSTOM,
         _ => true,
     }
@@ -162,6 +285,7 @@ fn holds(target: &Target) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::DeviceKind;
 
     const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100 };
 
@@ -174,6 +298,7 @@ mod tests {
         keyboard.resize(80, 0);
         assert_eq!(regions(&keyboard), [0x05]);
         assert!(regions(&[0; 80]).is_empty());
+        assert_eq!((picture_size(&mouse), picture_size(&keyboard), picture_size(&[0; 80])), ((1, 13), (9, 24), (0, 0)));
     }
 
     #[test]
@@ -205,6 +330,33 @@ mod tests {
         assert!(!allowed(0x02, 12, &[0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(!allowed(0x03, 5, &[0; 5]));
         assert!(!allowed(0x02, 6, &[0, 5, 1, 0, 0, 1, 0xFF, 0, 0]));
+    }
+
+    #[test]
+    fn pictures_are_volatile_and_fit() {
+        let row = row_args(5, &[[1, 2, 3]; 24]);
+        assert_eq!((row.len(), &row[..8]), (77, &[0, 0, 5, 0, 23, 1, 2, 3][..]));
+        assert!(allowed_in_picture(0x03, &row) && allowed_in_picture(0x03, &row_args(0, &[[0; 3]; MAX_COLUMNS as usize])));
+        assert!(allowed_in_picture(0x02, &SHOW_ROWS));
+        // The saved slot, another effect, a row cut short, any other command.
+        let mut saved = row.clone();
+        saved[0] = 1;
+        assert!(!allowed_in_picture(0x03, &saved) && !allowed_in_picture(0x03, &row[..76]));
+        assert!(!allowed_in_picture(0x02, &effect_args(5, &RED)) && !allowed_in_picture(0x04, &[0, 5, 0]));
+    }
+
+    #[test]
+    fn lamps_lie_on_their_device() {
+        let (keyboard, mouse) = (Kind::Device(DeviceKind::Keyboard), Kind::Device(DeviceKind::Mouse));
+        for row in 0..9 {
+            for column in 0..24 {
+                for pid in [BLACKWIDOW_V4_PRO, 0x0258] {
+                    let place = lamp(pid, keyboard, (9, 24), row, column);
+                    assert!((0.0..=1.0).contains(&place.x) && (0.0..=0.7).contains(&place.y), "{pid:X} {row} {column} {place:?}");
+                }
+            }
+        }
+        assert!((0..13).all(|i| (1.15..1.3).contains(&lamp(0x00AB, mouse, (1, 13), 0, i).x)));
     }
 
     #[test]

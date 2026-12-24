@@ -75,6 +75,8 @@ const DEVICE_CHANGE_TIMER: usize = 4;
 const POLL_TIMER: usize = 5;
 /// How long the lighting worker's own traffic can take.
 const LIGHTS_QUIET: Duration = Duration::from_secs(3);
+/// How long GearBar waits on closing for the light effects it draws to end.
+const LIGHTS_END: Duration = Duration::from_millis(1500);
 const RESUME_TIMER: usize = 6;
 /// How long after the PC wakes up the lights are shown again: USB devices restart meanwhile.
 const RESUME_MS: u32 = 5000;
@@ -486,6 +488,21 @@ impl State {
         let controller = CONTROLLER.get().0 as isize;
         self.lights_worker = Some(lighting::start(self.preferences.lights.clone(), move || notify_read_done(controller)));
         self.scan_lights(Again::No);
+    }
+
+    /// The lowest battery among the devices in use, for the light effect that shows it.
+    fn tell_battery(&self) {
+        let used = self.readings.iter().filter(|r| r.connected && !r.asleep && (0..=100).contains(&r.percent));
+        lighting::set_battery(used.min_by_key(|r| r.percent).map(|r| (r.percent as u8, r.charging)));
+    }
+
+    /// Has the light effects GearBar draws end in good order; it closes after that.
+    fn stop_lights(&mut self) {
+        if let Some((commands, results)) = self.lights_worker.take() {
+            let _ = commands.send(lighting::Command::Quit);
+            let end = Instant::now() + LIGHTS_END;
+            while results.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok() {}
+        }
     }
 
     /// Looks for lights and shows the chosen looks on new ones, and once more on those of `again`.
@@ -1144,6 +1161,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     let mut state = state.borrow_mut();
                     let state = state.as_mut().unwrap();
                     let changed = state.receive();
+                    state.tell_battery();
                     if Instant::now() >= state.next {
                         state.poll();
                     }
@@ -1274,6 +1292,13 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 if CONTROLLER.get() == window {
                     remove_tray_icon(window);
                     close_notice(window);
+                    STATE.with(|state| {
+                        if let Ok(mut state) = state.try_borrow_mut()
+                            && let Some(state) = state.as_mut()
+                        {
+                            state.stop_lights();
+                        }
+                    });
                     for view in VIEWS.with(|views| std::mem::take(&mut *views.borrow_mut())) {
                         view.destroy();
                     }
@@ -1726,6 +1751,7 @@ fn flyout_settings_state() -> flyout::SettingsState {
             custom_icons: state.preferences.icons.keys().cloned().collect(),
             expanded: state.preferences.expanded.clone(),
             offline_open: state.preferences.offline_open,
+            lights_open: state.preferences.lights_open,
             bt_sound_fix: state.preferences.bt_sound_fix,
             update_check: state.preferences.update_check,
             update_install: state.preferences.update_install,
@@ -1846,6 +1872,7 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
         flyout::Action::SetKeepLast(value) => (21, value as isize),
         flyout::Action::OpenSettings => (20, 0),
         flyout::Action::SetOfflineOpen(open) => (23, open as isize),
+        flyout::Action::SetLightsOpen(open) => (33, open as isize),
         flyout::Action::SetExpanded { key, open } => {
             if let Ok(mut slot) = FLYOUT_EXPANDED.lock() {
                 *slot = Some((key, open));
@@ -2107,11 +2134,13 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                 chart::refresh_names(&all);
             }
         }
-        23 => {
+        23 | 33 => {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let state = state.as_mut().unwrap();
-                state.preferences.offline_open = extra != 0;
+                let preferences = &mut state.preferences;
+                let open = if code == 23 { &mut preferences.offline_open } else { &mut preferences.lights_open };
+                *open = extra != 0;
                 if !state.demo {
                     state.preferences.save();
                 }

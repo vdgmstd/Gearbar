@@ -31,8 +31,15 @@ use crate::device::{self, DeviceKind};
 use crate::drivers::logitech::{Hidpp, Reply, parse_pairing, physical_key};
 use crate::hid::{self, HidColl};
 
-pub(super) const DRIVER: Driver =
-    Driver { find, show, holds: |_| true, again: Some(|target, look| show(target, look, true)), blind: |_| false, dims: |_| false };
+pub(super) const DRIVER: Driver = Driver {
+    find,
+    show,
+    holds: |_| true,
+    again: Some(|target, look| show(target, look, true)),
+    blind: |_| false,
+    dims: |_| false,
+    open: None,
+};
 
 const VID: u16 = 0x046D;
 /// Not the one of the battery reads, so that neither takes a reply meant for the other: a reply of

@@ -27,8 +27,15 @@ use crate::device::DeviceKind;
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
 
-pub(super) const DRIVER: Driver =
-    Driver { find, show, holds: |_| true, again: Some(|target, look| show(target, look, true)), blind: |_| false, dims: |_| false };
+pub(super) const DRIVER: Driver = Driver {
+    find,
+    show,
+    holds: |_| true,
+    again: Some(|target, look| show(target, look, true)),
+    blind: |_| false,
+    dims: |_| false,
+    open: None,
+};
 
 const VID: u16 = 0x0B05;
 const REPORT_LEN: u16 = 65;
@@ -227,7 +234,7 @@ fn look_packet(layout: Layout, look: &Look) -> Option<Vec<u8>> {
         Effect::Solid => 0,
         Effect::Breathing => 1,
         Effect::Rainbow => 2,
-        Effect::Device => return None,
+        _ => return None,
     };
     let [r, g, b] = if look.on && effect.has_color() { look.rgb() } else { [0; 3] };
     let speed = |moving: u8| if mode == 0 { 0 } else { moving };

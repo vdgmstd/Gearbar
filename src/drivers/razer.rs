@@ -54,6 +54,17 @@ pub(crate) enum Answer {
     No,
 }
 
+/// Sends lighting commands (id, size, arguments) of class 0F one after another without waiting for
+/// answers, `pause` ms apart: a picture for lights that take single colours.
+pub(crate) fn lighting_stream(d: &HidDev, tid: u8, commands: &[(u8, Vec<u8>)], pause: u64) -> bool {
+    let _one = MAILBOX.lock().unwrap_or_else(|e| e.into_inner());
+    commands.iter().all(|(id, args)| {
+        let sent = d.set_feature_strict(&packet(tid, 0x0F, *id, args.len() as u8, args));
+        sleep_ms(pause);
+        sent
+    })
+}
+
 /// Lighting commands (class 0F, on older devices 03). The reply names its own data size, which can
 /// be smaller than the one asked for. A command is sent at most twice: a write must not pile up.
 pub(crate) fn lighting(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8, args: &[u8]) -> (Answer, Vec<u8>) {

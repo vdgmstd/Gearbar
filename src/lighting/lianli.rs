@@ -44,8 +44,15 @@ use std::time::Duration;
 use super::{Driver, Effect, Kind, Look, Shown, Target, hue_color, key_of};
 use crate::hid::{self, HidColl, HidDev};
 
-pub(super) const DRIVER: Driver =
-    Driver { find, show, holds: |_| true, again: Some(|target, look| show(target, look, true)), blind: |_| false, dims: |_| false };
+pub(super) const DRIVER: Driver = Driver {
+    find,
+    show,
+    holds: |_| true,
+    again: Some(|target, look| show(target, look, true)),
+    blind: |_| false,
+    dims: |_| false,
+    open: None,
+};
 
 const VID: u16 = 0x0CF2;
 const REPORT: u8 = 0xE0;

@@ -963,6 +963,7 @@ mod tests {
             busy: false,
             custom_icons: Default::default(),
             offline_open: false,
+            lights_open: true,
             expanded: Default::default(),
             bt_sound_fix: true,
             update_check: true,

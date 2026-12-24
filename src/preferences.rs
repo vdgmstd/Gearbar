@@ -71,6 +71,8 @@ pub struct Preferences {
     pub show_offline: bool,
     /// The flyout's "Disconnected devices" section is unfolded. Default folded.
     pub offline_open: bool,
+    /// The flyout's "Lighting" section is unfolded.
+    pub lights_open: bool,
     /// Devices whose options (sound, mouse...) are unfolded in the flyout. Default folded.
     pub expanded: BTreeSet<String>,
     /// With nothing online: how many of the devices online last stay on the taskbar (grey), so
@@ -177,6 +179,7 @@ impl Preferences {
             strip_style,
             show_offline: json["show_offline"].as_bool().unwrap_or(true),
             offline_open: json["offline_open"].as_bool().unwrap_or(false),
+            lights_open: json["lights_open"].as_bool().unwrap_or(true),
             expanded: json["expanded"].as_array().map(|items| strings(items)).unwrap_or_default(),
             keep_last: json["keep_last"].as_u64().map(|n| n as u8).filter(|n| KEEP_LAST_CHOICES.contains(n)).unwrap_or(1),
             language,
@@ -212,6 +215,7 @@ impl Preferences {
             },
             "show_offline": self.show_offline,
             "offline_open": self.offline_open,
+            "lights_open": self.lights_open,
             "expanded": self.expanded,
             "keep_last": self.keep_last,
             "language": self.language,

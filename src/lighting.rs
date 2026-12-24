@@ -6,6 +6,10 @@
 //! GearBar is left alone. Drivers write to the device's volatile memory only, so the worker shows
 //! the chosen look again when GearBar starts, a device comes back or the PC wakes up. Windows
 //! keeps the look of its own ("Dynamic Lighting") lights itself.
+//!
+//! Some effects GearBar draws itself (`scenes`), on lights that take single colours: they are sent
+//! picture by picture (`stage`), so they show only while GearBar runs. When it closes, one colour of
+//! theirs stays.
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -15,15 +19,20 @@ use serde_json::{Value, json};
 use crate::device::{self, DeviceKind};
 use crate::drivers::logitech::physical_key;
 use crate::hid::{self, HidColl};
+use stage::Stream;
 
 mod asus;
 mod hubs;
 mod lianli;
 mod logitech;
 mod razer;
+mod scenes;
 mod smallones;
+mod stage;
 mod steelseries;
 mod windows;
+
+pub use scenes::set_battery;
 
 /// The key of the row that changes every light at once.
 pub const ALL: &str = "light:*";
@@ -35,14 +44,54 @@ pub enum Effect {
     Rainbow,
     /// The device's own lighting (or its maker's program): GearBar shows nothing on it.
     Device,
+    // Drawn by GearBar (`scenes`):
+    Wave,
+    Aurora,
+    Campfire,
+    Ocean,
+    Storm,
+    Fireflies,
+    Comet,
+    Heartbeat,
+    /// The sky at this time of day.
+    Sky,
+    /// The lowest battery.
+    Battery,
 }
 
 impl Effect {
-    const NAMES: [(Effect, &str); 4] =
-        [(Effect::Solid, "solid"), (Effect::Breathing, "breathing"), (Effect::Rainbow, "rainbow"), (Effect::Device, "device")];
+    const NAMES: [(Effect, &str); 14] = [
+        (Effect::Solid, "solid"),
+        (Effect::Breathing, "breathing"),
+        (Effect::Rainbow, "rainbow"),
+        (Effect::Device, "device"),
+        (Effect::Wave, "wave"),
+        (Effect::Aurora, "aurora"),
+        (Effect::Campfire, "campfire"),
+        (Effect::Ocean, "ocean"),
+        (Effect::Storm, "storm"),
+        (Effect::Fireflies, "fireflies"),
+        (Effect::Comet, "comet"),
+        (Effect::Heartbeat, "heartbeat"),
+        (Effect::Sky, "sky"),
+        (Effect::Battery, "battery"),
+    ];
+    /// Those of `scenes`, in the order they are offered.
+    const DRAWN: [Effect; 10] = [
+        Effect::Wave,
+        Effect::Aurora,
+        Effect::Campfire,
+        Effect::Ocean,
+        Effect::Storm,
+        Effect::Fireflies,
+        Effect::Comet,
+        Effect::Heartbeat,
+        Effect::Sky,
+        Effect::Battery,
+    ];
 
     pub fn has_color(self) -> bool {
-        matches!(self, Effect::Solid | Effect::Breathing)
+        matches!(self, Effect::Solid | Effect::Breathing | Effect::Comet | Effect::Heartbeat)
     }
 }
 
@@ -196,6 +245,7 @@ pub fn all_row(lights: &[Light]) -> Option<Light> {
         kind: Kind::All,
         effects: [Effect::Solid, Effect::Breathing, Effect::Rainbow]
             .into_iter()
+            .chain(Effect::DRAWN)
             .filter(|effect| lights.iter().any(|light| light.effects.contains(effect)))
             .collect(),
         look: Look {
@@ -251,7 +301,11 @@ pub fn sample() -> Vec<Light> {
         key: key.into(),
         name: name.into(),
         kind,
-        effects: [Effect::Solid, Effect::Breathing, Effect::Rainbow].into_iter().chain(own.then_some(Effect::Device)).collect(),
+        effects: [Effect::Solid, Effect::Breathing, Effect::Rainbow]
+            .into_iter()
+            .chain(own.then_some(Effect::Device))
+            .chain(Effect::DRAWN)
+            .collect(),
         look,
         note: Note::None,
         own_back: true,
@@ -307,6 +361,9 @@ struct Driver {
     /// Off only dims the light, so its own lighting is back when it is switched on again. Elsewhere
     /// off paints it black, and only `Effect::Device`, if it has that, undoes it.
     dims: fn(&Target) -> bool,
+    /// Lights that take single colours, for the effects GearBar draws. Only used on those whose
+    /// `effects` name them.
+    open: Option<stage::Open>,
 }
 
 /// In order of preference: a device found by one is not offered to the later ones.
@@ -445,6 +502,8 @@ pub enum Command {
         looks: Looks,
         settled: bool,
     },
+    /// GearBar closes: ends the effects it draws. The results' channel closes when that is done.
+    Quit,
 }
 
 /// The lights found, as of the change `seq`.
@@ -464,6 +523,8 @@ struct Worker {
     notes: BTreeMap<String, Note>,
     /// Looks still to show on a device that slept.
     waiting: Looks,
+    /// The effects drawn now, by light.
+    streams: BTreeMap<String, Stream>,
     seq: u32,
 }
 
@@ -472,7 +533,8 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
     let (commands, receive) = mpsc::channel();
     let (send, results) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut worker = Worker { chosen, targets: Vec::new(), notes: BTreeMap::new(), waiting: Looks::new(), seq: 0 };
+        let mut worker =
+            Worker { chosen, targets: Vec::new(), notes: BTreeMap::new(), waiting: Looks::new(), streams: BTreeMap::new(), seq: 0 };
         let mut check = false;
         loop {
             let first = if check {
@@ -498,7 +560,7 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
                 continue;
             };
             // Everything that queued up meanwhile: the newest look of each light counts.
-            let (mut scan, mut again, mut looks, mut settled) = (false, Again::No, Looks::new(), false);
+            let (mut scan, mut again, mut looks, mut settled, mut quit) = (false, Again::No, Looks::new(), false, false);
             for command in std::iter::once(first).chain(std::iter::from_fn(|| receive.try_recv().ok())) {
                 match command {
                     Command::Changed => worker.forget_unplugged(),
@@ -508,7 +570,12 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
                         looks.extend(l);
                         settled |= s;
                     }
+                    Command::Quit => quit = true,
                 }
+            }
+            if quit {
+                worker.quit();
+                return;
             }
             if scan {
                 worker.scan(&again);
@@ -536,6 +603,57 @@ impl Worker {
     fn forget_unplugged(&mut self) {
         let paths = hid::interface_paths();
         self.targets.retain(|(_, target)| paths.contains(&target.coll.path));
+        self.end_lost_streams();
+    }
+
+    /// Ends what is drawn on lights that are gone, or are reached another way now.
+    fn end_lost_streams(&mut self) {
+        let served = |key: &String, stream: &mut Stream| self.targets.iter().any(|(_, t)| t.key == *key && stream.serves(t));
+        let lost: Vec<(String, Stream)> = self.streams.extract_if(.., |key, stream| !served(key, stream)).collect();
+        for (_, stream) in lost {
+            stream.stop();
+        }
+    }
+
+    /// Draws the chosen effects where that is not done yet: on new lights and at the start, and
+    /// afresh on those of `again`.
+    fn resume_streams(&mut self, again: &Again) {
+        for (driver, target) in &self.targets {
+            let Some(look) = self.chosen.get(&target.key).filter(|look| look.on && look.effect.is_drawn()) else { continue };
+            // Something else was chosen in Windows' settings: that counts.
+            let taken = target.current.is_some_and(|now| {
+                let left_by_us = now.effect == Effect::Solid && now.color == look.effect.still(look.color);
+                !(now.effect == Effect::Device || left_by_us && !self.streams.contains_key(&target.key))
+            });
+            if taken {
+                if let Some(stream) = self.streams.remove(&target.key) {
+                    stream.abandon();
+                }
+                continue;
+            }
+            if again.includes(product_of(target))
+                && let Some(stream) = self.streams.remove(&target.key)
+            {
+                stream.stop();
+            }
+            if !self.streams.contains_key(&target.key)
+                && target.effects.contains(&look.effect)
+                && let Some(open) = DRIVERS[*driver].open
+            {
+                self.streams.insert(target.key.clone(), Stream::start(target, open, *look));
+            }
+        }
+    }
+
+    /// Without GearBar nothing moves: a drawn effect leaves one colour.
+    fn quit(&mut self) {
+        for (key, stream) in std::mem::take(&mut self.streams) {
+            stream.stop();
+            let target = self.targets.iter().find(|(_, target)| target.key == key);
+            if let (Some((driver, target)), Some(look)) = (target, self.chosen.get(&key)) {
+                (DRIVERS[*driver].show)(target, &Look { effect: Effect::Solid, color: look.effect.still(look.color), ..*look }, true);
+            }
+        }
     }
 
     fn scan(&mut self, again: &Again) {
@@ -560,7 +678,7 @@ impl Worker {
             let new = !known.contains(&(*driver, target.key.clone()));
             if (new || again.includes(product_of(target)) || (DRIVERS[*driver].blind)(target))
                 && !looks.contains_key(&target.key)
-                && let Some(look) = self.chosen.get(&target.key).filter(|look| look.shown())
+                && let Some(look) = self.chosen.get(&target.key).filter(|look| look.shown() && !(look.on && look.effect.is_drawn()))
             {
                 lost.insert(target.key.clone(), *look);
             }
@@ -570,6 +688,8 @@ impl Worker {
             self.targets.push((driver, target));
         }
         sort(&mut self.targets);
+        self.end_lost_streams();
+        self.resume_streams(again);
         self.show(looks, true);
         for (key, look) in lost {
             let driver = self.targets.iter().find(|(_, target)| target.key == key).map(|(driver, _)| &DRIVERS[*driver]);
@@ -593,7 +713,30 @@ impl Worker {
                 continue;
             };
             let driver = &DRIVERS[*driver];
-            let shown = run(driver, target);
+            let drawn = look.on && look.effect.is_drawn();
+            let open = driver.open.filter(|_| target.effects.contains(&look.effect));
+            let shown = match (drawn, open, self.streams.remove(&key)) {
+                (true, Some(_), Some(stream)) if stream.serves(target) => {
+                    stream.change(look);
+                    self.streams.insert(key.clone(), stream);
+                    Shown::Yes
+                }
+                (true, Some(open), stream) => {
+                    if let Some(stream) = stream {
+                        stream.stop();
+                    }
+                    self.streams.insert(key.clone(), Stream::start(target, open, look));
+                    Shown::Yes
+                }
+                (true, None, _) => Shown::Failed,
+                (false, _, stream) => {
+                    // Its last picture must not come after the look.
+                    if let Some(stream) = stream {
+                        stream.stop();
+                    }
+                    run(driver, target)
+                }
+            };
             let note = match shown {
                 Shown::Asleep => {
                     self.waiting.insert(key.clone(), look);
@@ -620,7 +763,9 @@ impl Worker {
     fn check(&mut self) -> bool {
         let mut changed = false;
         for (driver, target) in &self.targets {
-            let chosen = self.chosen.get(&target.key).is_some_and(|look| look.on && look.shown());
+            // A light drawn on is repainted all the time.
+            let chosen =
+                self.chosen.get(&target.key).is_some_and(|look| look.on && look.shown()) && !self.streams.contains_key(&target.key);
             let note = self.notes.entry(target.key.clone()).or_default();
             if chosen && *note != Note::Asleep && !(DRIVERS[*driver].holds)(target) && *note != Note::Overridden {
                 *note = Note::Overridden;
@@ -636,7 +781,7 @@ impl Worker {
             .iter()
             .map(|(driver, target)| {
                 let chosen = self.chosen.get(&target.key).copied();
-                let look = match target.current {
+                let look = match target.current.filter(|_| !self.streams.contains_key(&target.key)) {
                     // Off tells nothing about the look to come back to.
                     Some(now) if !now.on => Look { on: false, ..chosen.unwrap_or(now) },
                     Some(now) => now,
@@ -754,7 +899,14 @@ mod tests {
             current,
             level: None,
         };
-        Worker { chosen: Looks::new(), targets: vec![(0, target)], notes: BTreeMap::new(), waiting: Looks::new(), seq: 3 }
+        Worker {
+            chosen: Looks::new(),
+            targets: vec![(0, target)],
+            notes: BTreeMap::new(),
+            waiting: Looks::new(),
+            streams: BTreeMap::new(),
+            seq: 3,
+        }
     }
 
     #[test]

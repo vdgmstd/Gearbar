@@ -44,9 +44,11 @@ pub(super) const DRIVER: Driver = Driver {
     again: Some(|target, look| show(target, look, true)),
     blind: |target| matches!(group_of(target), Some(Apex(Gen::Air))),
     dims: |target| matches!(group_of(target), Some(Apex3 | Apex3Tkl)),
+    open: None,
 };
 /// Not shown again after a power loss: that would be one more write to its memory.
-pub(super) const RIVAL_5: Driver = Driver { find: find_rival_5, show, holds: |_| true, again: None, blind: |_| false, dims: |_| false };
+pub(super) const RIVAL_5: Driver =
+    Driver { find: find_rival_5, show, holds: |_| true, again: None, blind: |_| false, dims: |_| false, open: None };
 
 const VID: u16 = 0x1038;
 /// Old mice hang when commands come faster (rivalcfg).

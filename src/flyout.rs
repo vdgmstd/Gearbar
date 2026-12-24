@@ -67,6 +67,14 @@ const AUDIO_ROW: i32 = 36;
 /// Section header above each group of devices (Audio, Mice and keyboards, ...).
 const GROUP_H: i32 = 32;
 const PILL_H: i32 = 28;
+/// A ready colour of the lights.
+const SWATCH: i32 = 18;
+/// The lights' effect buttons: from line to line, side by side, the "Scenes" heading, and the room
+/// under them.
+const EFFECT_LINE: i32 = 34;
+const EFFECT_GAP: i32 = 6;
+const SCENES_H: i32 = 26;
+const EFFECTS_END: i32 = 8;
 const PAIR_GAP: i32 = 4;
 const PILL_GAP: i32 = 12;
 const SETTINGS_WIDTH: i32 = 280;
@@ -140,6 +148,8 @@ pub enum Action {
     SetKeepLast(u8),
     /// Flyout → the "Disconnected devices" section folded (false) or unfolded (true).
     SetOfflineOpen(bool),
+    /// Flyout → the "Lighting" section folded (false) or unfolded (true).
+    SetLightsOpen(bool),
     /// Flyout → a device's options folded (false) or unfolded (true).
     SetExpanded {
         key: String,
@@ -206,6 +216,8 @@ pub struct SettingsState {
     pub custom_icons: BTreeSet<String>,
     /// The flyout's "Disconnected devices" section is unfolded.
     pub offline_open: bool,
+    /// The "Lighting" section is unfolded.
+    pub lights_open: bool,
     /// Devices whose options are unfolded.
     pub expanded: BTreeSet<String>,
     /// "Fix Bluetooth sound quality" is on.
@@ -331,6 +343,8 @@ enum ChromeHit {
     Pin,
     /// The "Disconnected devices" header.
     FoldOffline,
+    /// The "Lighting" header.
+    FoldLights,
 }
 
 struct EditState {
@@ -450,6 +464,9 @@ thread_local! {
     static PICKER_ANIM: Cell<Option<(f32, bool)>> = const { Cell::new(None) };
     /// The "Disconnected devices" section folding or unfolding: how much of it shows (0-1).
     static OFFLINE_ANIM: Cell<Option<f32>> = const { Cell::new(None) };
+    /// The same for the "Lighting" section.
+    static LIGHTS_OPEN: Cell<bool> = const { Cell::new(true) };
+    static LIGHTS_ANIM: Cell<Option<f32>> = const { Cell::new(None) };
     /// How far the device list is scrolled when it does not fit the screen (the header and the
     /// command bar stay put).
     static LIST_SCROLL: Cell<i32> = const { Cell::new(0) };
@@ -708,6 +725,7 @@ fn open(
         // Widget on the left → flyout opens rightward; on the right → leftward (tray side).
         let open_right = settings.cascade_open_right;
         OFFLINE_OPEN.set(settings.offline_open);
+        LIGHTS_OPEN.set(settings.lights_open);
         LIST_SCROLL.set(0);
         EXPANDED.with(|set| *set.borrow_mut() = settings.expanded.clone());
         POINTER.set(gearbar::pointer::read());
@@ -826,14 +844,34 @@ fn unfolded_part(key: &str) -> f32 {
     shown.unwrap_or(if expanded(key) { 1.0 } else { 0.0 })
 }
 
-/// Effect buttons in one line: four are two lines of two, so that longer names fit.
-fn effect_columns(light: &Light) -> i32 {
-    if light.effects.len() == 4 { 2 } else { 3 }
+/// The effect buttons of a light, from the first effects line down: where each is, where the
+/// "Scenes" heading is if there are scenes, and the height of it all.
+fn effect_buttons(light: &Light, width: i32) -> (Vec<(Effect, RECT)>, Option<i32>, i32) {
+    let (scenes, plain): (Vec<Effect>, Vec<Effect>) = light.effects.iter().partition(|effect| effect.is_scene());
+    let mut buttons = Vec::new();
+    let mut place = |effects: &[Effect], top: i32| {
+        // Four are two lines of two, so that longer names fit.
+        let columns = if effects.len() == 4 { 2 } else { 3 };
+        let button = (width - (columns - 1) * s(EFFECT_GAP)) / columns;
+        for (i, &effect) in effects.iter().enumerate() {
+            let left = (i as i32 % columns) * (button + s(EFFECT_GAP));
+            let top = top + i as i32 / columns * s(EFFECT_LINE);
+            buttons.push((effect, RECT { left, top, right: left + button, bottom: top + s(PILL_H) }));
+        }
+        top + (effects.len() as i32 + columns - 1) / columns * s(EFFECT_LINE)
+    };
+    let end = place(&plain, 0);
+    if scenes.is_empty() {
+        return (buttons, None, end);
+    }
+    let end = place(&scenes, end + s(SCENES_H));
+    let heading = buttons.iter().find(|(effect, _)| effect.is_scene()).map(|(_, rect)| rect.top - s(SCENES_H));
+    (buttons, heading, end)
 }
 
-/// A light's options: brightness, ready colours, any colour, effects.
+/// A light's options: brightness, any colour, ready colours, effects.
 fn light_options_height(light: &Light) -> i32 {
-    (3 + (light.effects.len() as i32 + effect_columns(light) - 1) / effect_columns(light)) * s(AUDIO_ROW)
+    3 * s(AUDIO_ROW) + effect_buttons(light, s(MIN_WIDTH)).2 + s(EFFECTS_END)
 }
 
 fn light_row_height(light: &Light) -> i32 {
@@ -852,7 +890,13 @@ fn light_rows() -> Vec<Light> {
 /// The whole "Lighting" section: its header and rows; nothing without lights.
 fn lights_height() -> i32 {
     let rows = light_rows();
-    if rows.is_empty() { 0 } else { s(GROUP_H) + rows.iter().map(light_row_height).sum::<i32>() }
+    if rows.is_empty() { 0 } else { s(GROUP_H) + lights_shown(rows.iter().map(light_row_height).sum()) }
+}
+
+/// How much of the "Lighting" rows' height shows: all, nothing, or part while they fold.
+fn lights_shown(rows: i32) -> i32 {
+    let part = LIGHTS_ANIM.get().unwrap_or(if LIGHTS_OPEN.get() { 1.0 } else { 0.0 });
+    (rows as f32 * part).round() as i32
 }
 
 /// Whether the device has options to unfold: the headphones / microphone buttons, the mouse's.
@@ -2243,6 +2287,25 @@ fn draw_hue_track(hdc: HDC, (left, right): (i32, i32), c: i32) {
     }
 }
 
+/// Three colours that run into each other.
+fn draw_preview(hdc: HDC, rect: RECT, colours: [u32; 3]) {
+    let corner = |x: i32, y: i32, colour: u32| {
+        let [r, g, b] = [0, 8, 16].map(|shift| ((colour >> shift & 0xFF) as u16) << 8);
+        TRIVERTEX { x, y, Red: r, Green: g, Blue: b, Alpha: 0 }
+    };
+    let middle = (rect.left + rect.right) / 2;
+    let corners = [
+        corner(rect.left, rect.top, colours[0]),
+        corner(middle, rect.bottom, colours[1]),
+        corner(middle, rect.top, colours[1]),
+        corner(rect.right, rect.bottom, colours[2]),
+    ];
+    let halves = [GRADIENT_RECT { UpperLeft: 0, LowerRight: 1 }, GRADIENT_RECT { UpperLeft: 2, LowerRight: 3 }];
+    unsafe {
+        let _ = GradientFill(hdc, &corners, halves.as_ptr().cast(), 2, GRADIENT_FILL_RECT_H);
+    }
+}
+
 /// The "Lighting" section from `y`: its header, then a row per light. Returns where it ends.
 fn draw_lights(
     hdc: HDC,
@@ -2259,8 +2322,23 @@ fn draw_lights(
     if lights.is_empty() {
         return y;
     }
-    draw_group_header(hdc, group_font, y, &tr("Lighting"));
+    // A button over the whole width, like "Disconnected devices".
+    if hover == hits.len() {
+        fill_hover(hdc, y, s(GROUP_H), client_w);
+    }
+    let count = LIGHTS.with(|l| l.borrow().len());
+    draw_fold_header(hdc, group_font, y, client_w, &tr("Lighting"), count, LIGHTS_OPEN.get());
+    hits.push(RowHit { top: y, bottom: y + s(GROUP_H), chrome: Some(ChromeHit::FoldLights), hoverable: true, ..Default::default() });
     y += s(GROUP_H);
+    let end = y + lights_shown(lights.iter().map(light_row_height).sum());
+    if end == y {
+        return end;
+    }
+    let (first_hit, first_tip) = (hits.len(), tips.len());
+    let folding = unsafe { SaveDC(hdc) };
+    unsafe {
+        let _ = IntersectClipRect(hdc, 0, 0, client_w, end);
+    }
     for light in &lights {
         let row_h = light_row_height(light);
         let hovered = hover == hits.len();
@@ -2300,7 +2378,21 @@ fn draw_lights(
         });
         y += row_h;
     }
-    y
+    unsafe {
+        let _ = RestoreDC(hdc, folding);
+    }
+    // While the section folds, only what shows can be hit.
+    let mut index = 0;
+    hits.retain(|hit| {
+        index += 1;
+        index <= first_hit || hit.bottom <= end
+    });
+    let mut index = 0;
+    tips.retain(|tip| {
+        index += 1;
+        index <= first_tip || tip.rect.bottom <= end
+    });
+    end
 }
 
 fn effect_label(effect: Effect) -> String {
@@ -2309,6 +2401,26 @@ fn effect_label(effect: Effect) -> String {
         Effect::Breathing => tr("Breathing"),
         Effect::Rainbow => tr("Rainbow"),
         Effect::Device => tr("Device default"),
+        Effect::Wave => tr("Wave"),
+        Effect::Aurora => tr("Aurora"),
+        Effect::Campfire => tr("Campfire"),
+        Effect::Ocean => tr("Ocean"),
+        Effect::Storm => tr("Thunderstorm"),
+        Effect::Fireflies => tr("Fireflies"),
+        Effect::Comet => tr("Comet"),
+        Effect::Heartbeat => tr("Heartbeat"),
+        Effect::Sky => tr("Sky"),
+        Effect::Battery => tr("Battery"),
+    }
+}
+
+/// What an effect does, where its name does not say it.
+fn effect_tip(effect: Effect) -> Option<String> {
+    match effect {
+        Effect::Comet => Some(tr("Flies from light to light")),
+        Effect::Sky => Some(tr("Follows the time of day")),
+        Effect::Battery => Some(tr("Shows the lowest battery")),
+        _ => None,
     }
 }
 
@@ -2414,18 +2526,18 @@ fn draw_light_options(
         let rect = draw_thumb(hdc, (l, r), c, l + (r - l) * hue / 359, look.color, hover, dragged, surface);
         hits.push(OptionHit::Hue { rect, left: l, right: r });
 
-        // The ready colours: round buttons spread from margin to margin.
-        let c = center(2);
-        let cell = s(PILL_H);
+        // The ready colours: small round buttons under the colour slider's track.
+        let c = center(2) - s(4);
+        let cell = s(SWATCH);
         let last = SWATCHES.len() as i32 - 1;
         for (i, &swatch) in SWATCHES.iter().enumerate() {
-            let x = left + i as i32 * (right - left - cell) / last;
+            let x = l - cell / 2 + i as i32 * (r - l) / last;
             let rect = RECT { left: x, top: c - cell / 2, right: x + cell, bottom: c - cell / 2 + cell };
             let selected = color == Some(swatch);
             let ring = if selected || hover == Some(rect) { palette.text } else { on_surface(palette.divider, surface) };
             crate::fluent::outline_round(hdc, rect, cell / 2, if selected { surface } else { swatch }, ring);
             if selected {
-                let inset = s(4);
+                let inset = s(3);
                 let dot = RECT { left: rect.left + inset, top: rect.top + inset, right: rect.right - inset, bottom: rect.bottom - inset };
                 crate::fluent::outline_round(hdc, dot, cell / 2 - inset, swatch, on_surface(palette.divider, surface));
             }
@@ -2434,12 +2546,23 @@ fn draw_light_options(
 
         // Effects: equal buttons, the current one tonal accent like the icon picker's.
         let base = on_surface(palette.button, surface);
-        let columns = effect_columns(light);
-        let width = (right - left - (columns - 1) * s(PILL_GAP)) / columns;
-        for (index, &effect) in light.effects.iter().enumerate() {
-            let c = center(3 + index as i32 / columns);
-            let x = left + (index as i32 % columns) * (width + s(PILL_GAP));
-            let rect = RECT { left: x, top: c - s(PILL_H) / 2, right: x + width, bottom: c + s(PILL_H) / 2 };
+        let effects_top = top + 3 * s(AUDIO_ROW);
+        let (buttons, heading, _) = effect_buttons(light, right - left);
+        if let Some(y) = heading {
+            let c = effects_top + y + s(SCENES_H) / 2;
+            SetTextColor(hdc, COLORREF(palette.text_secondary));
+            let _ = TextOutW(hdc, left, ui_fonts::cap_centered_y(hdc, c), &wide(&tr("Scenes")));
+            let rect = RECT { left, top: c - s(SCENES_H) / 2, right, bottom: c + s(SCENES_H) / 2 };
+            tips.push(TipHit { rect, tip: tr("GearBar draws these while it is running") });
+        }
+        for (effect, place) in buttons {
+            let rect = RECT {
+                left: left + place.left,
+                top: effects_top + place.top,
+                right: left + place.right,
+                bottom: effects_top + place.bottom,
+            };
+            let (x, width, c) = (rect.left, rect.right - rect.left, (rect.top + rect.bottom) / 2);
             let (hovered, selected) = (hover == Some(rect), look.effect == effect);
             let fill = match (selected, hovered) {
                 (true, _) => blend(base, accent, if hovered { 0.30 } else { 0.20 }),
@@ -2450,7 +2573,19 @@ fn draw_light_options(
             crate::fluent::outline_round(hdc, rect, s(4), fill, stroke);
             let label = fit_name(hdc, &effect_label(effect), width - 2 * s(ICON_TEXT_GAP));
             SetTextColor(hdc, COLORREF(if selected { accent } else { palette.text }));
-            let _ = TextOutW(hdc, x + (width - measure_text(hdc, &label)) / 2, ui_fonts::cap_centered_y(hdc, c), &wide(&label));
+            // A scene's colours run along the foot of its button.
+            let lift = if effect.is_scene() { s(2) } else { 0 };
+            let _ = TextOutW(hdc, x + (width - measure_text(hdc, &label)) / 2, ui_fonts::cap_centered_y(hdc, c) - lift, &wide(&label));
+            if let Some(colours) = effect.preview() {
+                draw_preview(
+                    hdc,
+                    RECT { left: x + s(8), top: rect.bottom - s(5), right: rect.right - s(8), bottom: rect.bottom - s(3) },
+                    colours,
+                );
+            }
+            if let Some(tip) = effect_tip(effect) {
+                tips.push(TipHit { rect, tip });
+            }
             hits.push(OptionHit::Effect { rect, effect });
         }
     }
@@ -2634,35 +2769,48 @@ fn fold_hit_at(point: POINT) -> Option<String> {
     row.fold.filter(|rect| point_in_rect(point, *rect)).and(row.device_key.or(row.light))
 }
 
-/// The "Disconnected devices" section's fold animation's id among `anim`'s.
+/// The sections' fold animations' ids among `anim`'s.
 const OFFLINE_ANIM_ID: HWND = HWND(0xF01E as *mut core::ffi::c_void);
+const LIGHTS_ANIM_ID: HWND = HWND(0xF01F as *mut core::ffi::c_void);
 
-/// Folds or unfolds "Disconnected devices" like a device's options (`toggle_options`).
+type Local<T> = &'static std::thread::LocalKey<Cell<T>>;
+
+/// Folds or unfolds "Disconnected devices".
 fn toggle_offline(window: HWND) {
-    let from = OFFLINE_ANIM.get().unwrap_or(if OFFLINE_OPEN.get() { 1.0 } else { 0.0 });
-    let open = !OFFLINE_OPEN.get();
-    crate::anim::cancel(OFFLINE_ANIM_ID);
-    OFFLINE_OPEN.set(open);
-    OFFLINE_ANIM.set(Some(from));
+    emit(Action::SetOfflineOpen(toggle_section(window, &OFFLINE_OPEN, &OFFLINE_ANIM, OFFLINE_ANIM_ID)));
+}
+
+/// Folds or unfolds "Lighting".
+fn toggle_lights(window: HWND) {
+    emit(Action::SetLightsOpen(toggle_section(window, &LIGHTS_OPEN, &LIGHTS_ANIM, LIGHTS_ANIM_ID)));
+}
+
+/// Folds or unfolds a section like a device's options (`toggle_options`); returns which.
+fn toggle_section(window: HWND, is_open_now: Local<bool>, anim: Local<Option<f32>>, id: HWND) -> bool {
+    let from = anim.get().unwrap_or(if is_open_now.get() { 1.0 } else { 0.0 });
+    let open = !is_open_now.get();
+    crate::anim::cancel(id);
+    is_open_now.set(open);
+    anim.set(Some(from));
     HOVER.set(usize::MAX);
     crate::anim::run_keyed(
-        OFFLINE_ANIM_ID,
+        id,
         if open { crate::anim::OPEN_MS } else { crate::anim::CLOSE_MS },
         move |t| {
             let part = if open { from + (1.0 - from) * crate::anim::decelerate(t) } else { from * (1.0 - crate::anim::accelerate(t)) };
-            OFFLINE_ANIM.set(Some(part));
+            anim.set(Some(part));
             if is_open() {
                 fit_to_content(window);
             }
         },
         move || {
-            OFFLINE_ANIM.set(None);
+            anim.set(None);
             if is_open() {
                 fit_to_content(window);
             }
         },
     );
-    emit(Action::SetOfflineOpen(open));
+    open
 }
 
 /// The options' fold animation's id among `anim`'s (not the flyout's handle, so it never cuts
@@ -5017,6 +5165,9 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                 } else if let Some(ChromeHit::FoldOffline) = hit_row(point).and_then(|r| r.chrome) {
                     toggle_offline(window);
                     LRESULT(0)
+                } else if let Some(ChromeHit::FoldLights) = hit_row(point).and_then(|r| r.chrome) {
+                    toggle_lights(window);
+                    LRESULT(0)
                 } else if let Some(ChromeHit::Pin) = hit_row(point).and_then(|r| r.chrome) {
                     PINNED.set(!PINNED.get());
                     let _ = InvalidateRect(Some(window), None, false);
@@ -6370,6 +6521,7 @@ pub fn refresh_if_open(readings: &[DeviceStatus], hidden: &BTreeSet<String>, low
     if keep_edit_key.is_some() {
         cancel_edit();
     }
+    LIGHTS_OPEN.set(settings.lights_open);
     OFFLINE_OPEN.set(settings.offline_open);
     EXPANDED.with(|set| *set.borrow_mut() = settings.expanded.clone());
     POINTER.set(gearbar::pointer::read());
@@ -6488,6 +6640,7 @@ mod tests {
                 busy: false,
                 custom_icons: Default::default(),
                 offline_open: false,
+                lights_open: true,
                 expanded: Default::default(),
                 bt_sound_fix: true,
                 update_check: true,
@@ -6914,6 +7067,10 @@ mod tests {
         LIGHTS.with(|l| *l.borrow_mut() = lighting::sample());
         let folded = content_height(&view.readings, &view.audio);
         assert_eq!(folded, without + s(GROUP_H) + 4 * s(ROW));
+        // The whole section folds down to its header.
+        LIGHTS_OPEN.set(false);
+        assert_eq!(content_height(&view.readings, &view.audio), without + s(GROUP_H));
+        LIGHTS_OPEN.set(true);
         let key = "light:keyboard";
         let width = s(402);
         OFFLINE_OPEN.set(true);
@@ -6928,7 +7085,7 @@ mod tests {
                 let (hits, tips) = render(memory, client, &view);
                 // Layout and hits agree: the command bar starts where the list ends.
                 assert_eq!(hits.last().unwrap().top, height - s(FOOTER));
-                assert_eq!(hits.len(), 2 + view.readings.len() + 1 + 4 + 3);
+                assert_eq!(hits.len(), 2 + view.readings.len() + 1 + 1 + 4 + 3);
                 for pair in hits.windows(2).filter(|p| p[1].light.is_some() || p[0].light.is_some()) {
                     assert!(pair[1].top >= pair[0].bottom || pair[0].chrome.is_some());
                 }
@@ -6936,7 +7093,7 @@ mod tests {
                 assert_eq!(rows.len(), 4);
                 assert!(rows.iter().all(|r| r.device_key.is_none() && r.action.is_none() && r.fold.is_some()));
                 let options = rows[1].options.len();
-                assert_eq!(options == 1 + 2 + SWATCHES.len() + 3, part == 1.0, "{name}: {options}");
+                assert_eq!(options == 1 + 2 + SWATCHES.len() + 13, part == 1.0, "{name}: {options}");
                 assert!(rows.iter().all(|r| r.options.iter().all(|o| o.rect().bottom <= r.bottom && o.rect().top >= r.top)));
                 assert!(tips.iter().any(|t| t.rect == rows[1].fold.unwrap()));
                 // The picker's row lookup agrees with the painted rows under the section.
@@ -6988,7 +7145,7 @@ mod tests {
             let (hits, _) = render(memory, client, &view);
             assert_eq!(hits.last().unwrap().top, height - s(FOOTER));
             let of = |key: &str| hits.iter().find(|h| h.light.as_deref() == Some(key)).unwrap();
-            assert_eq!(of("light:case").options.iter().filter(|o| matches!(o, OptionHit::Effect { .. })).count(), 4);
+            assert_eq!(of("light:case").options.iter().filter(|o| matches!(o, OptionHit::Effect { .. })).count(), 14);
             // A click on the name line folds, one between the options does not.
             HITS.set(hits.clone());
             let row = of(lighting::ALL);
