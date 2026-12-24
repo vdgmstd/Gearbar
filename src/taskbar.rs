@@ -24,7 +24,7 @@ use windows::core::{PCWSTR, w};
 use gearbar::device::{self, DeviceKind, DeviceStatus, retain_missing_device};
 use gearbar::{
     i18n::{tr, trf},
-    tray_probe, ui_fonts,
+    lighting, tray_probe, ui_fonts,
     util::wide,
 };
 
@@ -68,6 +68,9 @@ const NOTICE_TIMER: usize = 3;
 const DEVICE_CHANGE_TIMER: usize = 4;
 /// One-shot: a read is due sooner than the 1 s tick (plug/unplug follow-ups).
 const POLL_TIMER: usize = 5;
+const RESUME_TIMER: usize = 6;
+/// How long after the PC wakes up the lights are shown again: USB devices restart meanwhile.
+const RESUME_MS: u32 = 5000;
 /// winuser DBT_* (not always exported by the windows crate feature set we use)
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
@@ -83,6 +86,9 @@ static FLYOUT_REORDER: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static FLYOUT_ICON: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
 static FLYOUT_EXPANDED: Mutex<Option<(String, bool)>> = Mutex::new(None);
 static FLYOUT_MIC: Mutex<Option<(String, bool)>> = Mutex::new(None);
+/// Looks chosen in the flyout and whether the last of them is final. A dragged slider sends more
+/// than one before the first is handled: they add up.
+static FLYOUT_LIGHTS: Mutex<(lighting::Looks, bool)> = Mutex::new((lighting::Looks::new(), false));
 
 struct State {
     readings: Vec<DeviceStatus>,
@@ -124,6 +130,11 @@ struct State {
     next_mic_check: Instant,
     /// Bluetooth devices online at the last read: one that was not counts as just connected.
     bt_online: BTreeSet<String>,
+    lights: Vec<lighting::Light>,
+    /// The lighting worker; none with `--demo`.
+    lights_worker: Option<(mpsc::Sender<lighting::Command>, Receiver<lighting::Found>)>,
+    /// Counts the changes sent to the worker: an answer to an earlier one is out of date.
+    lights_seq: u32,
 }
 
 /// What the sound fix found for one Bluetooth device.
@@ -431,6 +442,52 @@ impl State {
         });
     }
 
+    fn start_lights(&mut self) {
+        if self.demo {
+            return;
+        }
+        let controller = CONTROLLER.get().0 as isize;
+        self.lights_worker = Some(lighting::start(self.preferences.lights.clone(), move || notify_read_done(controller)));
+        self.scan_lights(false);
+    }
+
+    /// Looks for lights; with `again`, the chosen looks are also shown once more.
+    fn scan_lights(&self, again: bool) {
+        if let Some((commands, _)) = &self.lights_worker {
+            let _ = commands.send(lighting::Command::Scan { again });
+        }
+    }
+
+    /// Shows looks chosen in the flyout, and remembers them once the slider is let go.
+    fn set_lights(&mut self, looks: lighting::Looks, settled: bool) {
+        for light in &mut self.lights {
+            if let Some(look) = looks.get(&light.key) {
+                light.look = *look;
+                light.note = lighting::Note::None;
+            }
+        }
+        self.preferences.lights.extend(looks.clone());
+        if self.demo {
+            return;
+        }
+        if settled {
+            self.preferences.save();
+        }
+        self.lights_seq = self.lights_seq.wrapping_add(1);
+        if let Some((commands, _)) = &self.lights_worker {
+            let _ = commands.send(lighting::Command::Show { seq: self.lights_seq, looks, settled });
+        }
+    }
+
+    /// Takes what the lighting worker found; true when the lights changed.
+    fn check_lights(&mut self) -> bool {
+        let Some((_, results)) = &self.lights_worker else { return false };
+        let Some(found) = results.try_iter().last().filter(|found| found.seq == self.lights_seq) else { return false };
+        let changed = self.lights != found.lights;
+        self.lights = found.lights;
+        changed
+    }
+
     /// "Fix Bluetooth sound quality": after each read, Bluetooth devices that came online (or were
     /// online at start) are queued for `check_mic_fix`, unless the user allowed their microphone.
     fn queue_mic_fix(&mut self) {
@@ -608,6 +665,8 @@ impl State {
                     (!reading.connected || reading.asleep, kind, reading.name.to_lowercase())
                 });
                 let asleep_before: BTreeSet<String> = self.readings.iter().filter(|r| r.asleep).map(|r| r.key.clone()).collect();
+                let online_before: BTreeSet<String> =
+                    self.readings.iter().filter(|r| r.connected && !r.asleep).map(|r| r.key.clone()).collect();
                 self.readings = observed;
                 // Devices online now move to the front (in strip order); when they go off one by
                 // one, the front ends up holding the last ones that were still online.
@@ -621,6 +680,11 @@ impl State {
                 if self.wake_poll && self.readings.iter().any(|r| asleep_before.contains(&r.key) && !r.asleep && r.connected) {
                     self.false_wakes = 0;
                     self.wake_poll = false;
+                }
+                // Cables and receivers settle in steps, and a mouse switched on again has lost its look.
+                let came_on = self.readings.iter().any(|r| r.connected && !r.asleep && !online_before.contains(&r.key));
+                if came_on || self.presence_urgent {
+                    self.scan_lights(came_on);
                 }
                 self.after_read_wake();
                 self.queue_mic_fix();
@@ -810,6 +874,9 @@ unsafe fn run_window(demo: bool, updated: bool) {
                 mic_fix_job: None,
                 next_mic_check: Instant::now(),
                 bt_online: BTreeSet::new(),
+                lights: if demo { lighting::sample() } else { Vec::new() },
+                lights_worker: None,
+                lights_seq: 0,
             })
         });
         STATE.with(|state| {
@@ -842,6 +909,11 @@ unsafe fn run_window(demo: bool, updated: bool) {
         CONTROLLER.set(window);
         crate::app_icon::apply_to_window(window);
         sync_tray_icon(window);
+        STATE.with(|state| {
+            if let Some(state) = state.borrow_mut().as_mut() {
+                state.start_lights();
+            }
+        });
         SetTimer(Some(window), 1, 1000, None);
         SendMessageW(window, WM_TIMER, Some(WPARAM(1)), None);
         if updated {
@@ -903,6 +975,21 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 });
                 LRESULT(0)
             }
+            WM_POWERBROADCAST => {
+                if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                    let _ = SetTimer(Some(window), RESUME_TIMER, RESUME_MS, None);
+                }
+                LRESULT(1)
+            }
+            WM_TIMER if wparam.0 == RESUME_TIMER => {
+                let _ = KillTimer(Some(window), RESUME_TIMER);
+                STATE.with(|state| {
+                    if let Some(state) = state.borrow().as_ref() {
+                        state.scan_lights(true);
+                    }
+                });
+                LRESULT(0)
+            }
             WM_DEVICECHANGE => {
                 let event = wparam.0;
                 if matches!(event, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED) {
@@ -916,7 +1003,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 if message == WM_TIMER && wparam.0 == POLL_TIMER {
                     let _ = KillTimer(Some(window), POLL_TIMER);
                 }
-                let (readings, all, changed, job, warning, due) = STATE.with(|state| {
+                let (readings, all, changed, lights, job, warning, due) = STATE.with(|state| {
                     let mut state = state.borrow_mut();
                     let state = state.as_mut().unwrap();
                     let changed = state.receive();
@@ -926,6 +1013,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     state.check_wake();
                     state.check_receivers();
                     let mic_changed = state.check_mic_fix();
+                    let lights = state.check_lights().then(|| state.lights.clone());
                     if Instant::now() >= state.next_update {
                         state.check_updates(false);
                     }
@@ -933,12 +1021,15 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     let due = (state.pending.is_none() && !state.demo)
                         .then(|| state.next.saturating_duration_since(Instant::now()))
                         .filter(|wait| *wait < Duration::from_secs(1));
-                    (state.visible(), state.flyout_devices(), changed || mic_changed, state.finished_job(), warning, due)
+                    (state.visible(), state.flyout_devices(), changed || mic_changed, lights, state.finished_job(), warning, due)
                 });
                 if let Some(wait) = due {
                     let _ = SetTimer(Some(CONTROLLER.get()), POLL_TIMER, (wait.as_millis() as u32).max(10), None);
                 }
                 sync_taskbars(&readings, changed);
+                if let Some(lights) = lights {
+                    flyout::set_lights(&lights);
+                }
                 if changed {
                     refresh_flyout();
                     // Keep open Battery history chips/series in sync with strip charging.
@@ -1515,6 +1606,14 @@ fn open_flyout_at_with_side(anchor: POINT, cascade_open_right: Option<bool>) {
         let state = state.as_ref().unwrap();
         (state.flyout_devices(), state.preferences.hidden.clone(), state.preferences.low_battery)
     });
+    // Shown as last known; a look around for lights runs meanwhile.
+    let lights = STATE.with(|state| {
+        let state = state.borrow();
+        let state = state.as_ref().unwrap();
+        state.scan_lights(false);
+        state.lights.clone()
+    });
+    flyout::set_lights(&lights);
     let mut settings = flyout_settings_state();
     if let Some(open_right) = cascade_open_right {
         settings.cascade_open_right = open_right;
@@ -1598,6 +1697,13 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
             }
             (26, 0)
         }
+        flyout::Action::SetLights { looks, settled } => {
+            if let Ok(mut slot) = FLYOUT_LIGHTS.lock() {
+                slot.0.extend(looks);
+                slot.1 |= settled;
+            }
+            (27, 0)
+        }
     }
 }
 
@@ -1611,7 +1717,18 @@ pub fn send_action(action: flyout::Action) {
 
 fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
     match code {
-        1 => STATE.with(|state| state.borrow_mut().as_mut().unwrap().poll()),
+        1 => STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let state = state.as_mut().unwrap();
+            state.scan_lights(false);
+            state.poll();
+        }),
+        27 => {
+            let (looks, settled) = FLYOUT_LIGHTS.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
+            if !looks.is_empty() {
+                STATE.with(|state| state.borrow_mut().as_mut().unwrap().set_lights(looks, settled));
+            }
+        }
         2 => {
             if let Some(message) = flyout::run_setup_wizard(window) {
                 notice(window, &message);

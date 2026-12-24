@@ -137,6 +137,12 @@ fn frame_key(c: &HidColl, kind: &str, report_id: u8, bytes: &[u8]) -> String {
     )
 }
 
+/// Lamp arrays, and ITE's lighting chips on motherboards: no battery there, and reading an unknown
+/// report from such a chip is not known to be harmless.
+fn is_lighting(vid: u16, page: u16) -> bool {
+    page == 0x59 || vid == 0x048D
+}
+
 /// Captures distinct frames for [`CAPTURE_SECS`] seconds. Safe: no writes on mouse/keyboard/media collections.
 /// `on_progress` receives elapsed seconds (0..=CAPTURE_SECS) about once per second.
 pub fn capture(on_progress: Option<&dyn Fn(u32)>) -> Vec<CapturedFrame> {
@@ -145,6 +151,7 @@ pub fn capture(on_progress: Option<&dyn Fn(u32)>) -> Vec<CapturedFrame> {
     let candidates: Vec<_> = collections
         .into_iter()
         .filter(|c| !known.contains(&(c.vid, c.pid)))
+        .filter(|c| !is_lighting(c.vid, c.page()))
         .filter(|c| is_vendor(c.page()) || (!is_input_busy(c.page()) && (c.in_len() >= 8 || c.feat_len() >= 8)))
         .take(16)
         .collect();
@@ -324,6 +331,12 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lighting_is_not_captured() {
+        assert!(is_lighting(0x048D, 0xFF89) && is_lighting(0x1532, 0x59));
+        assert!(!is_lighting(0x1532, 0xFF00));
+    }
 
     #[test]
     fn suggests_plain_percent_offset() {

@@ -23,6 +23,7 @@ use gearbar::audio_endpoints::{self as audio, DeviceAudio, Flow};
 use gearbar::device::DeviceStatus;
 use gearbar::i18n::{tr, trf};
 use gearbar::icons::{self, Icon};
+use gearbar::lighting::{self, Edit, Effect, Kind, Light, Looks, Note};
 use gearbar::ui_fonts;
 use gearbar::util::wide;
 
@@ -154,6 +155,11 @@ pub enum Action {
         key: String,
         allowed: bool,
     },
+    /// Flyout → looks chosen for lights; `settled` is false while a slider is still dragged.
+    SetLights {
+        looks: Looks,
+        settled: bool,
+    },
     /// Manual update check, or install when a release is already queued.
     CheckUpdates,
     Exit,
@@ -198,7 +204,7 @@ pub struct SettingsState {
     pub bt_sound_fix: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RowHit {
     top: i32,
     bottom: i32,
@@ -222,6 +228,8 @@ struct RowHit {
     fold: Option<RECT>,
     /// The mouse settings among the options.
     options: Vec<OptionHit>,
+    /// A row of the "Lighting" section: its light's key (`device_key` is None then).
+    light: Option<String>,
 }
 
 /// A mouse setting under a mouse's row (Windows' own, for every mouse).
@@ -235,12 +243,41 @@ enum OptionHit {
     Disconnect(RECT),
     /// "Remove": unpairs the device from Windows (after asking).
     Remove(RECT),
+    /// A light's switch.
+    LightPower(RECT),
+    /// A light's brightness slider: its hit area and its track's ends.
+    Brightness { rect: RECT, left: i32, right: i32 },
+    /// A colour of the row of swatches (0x00BBGGRR).
+    Swatch { rect: RECT, color: u32 },
+    /// The hue slider under the swatches.
+    Hue { rect: RECT, left: i32, right: i32 },
+    /// An effect button.
+    Effect { rect: RECT, effect: Effect },
 }
+
+/// What a slider drag moves, with its track's ends.
+#[derive(Clone, PartialEq)]
+enum SliderDrag {
+    Speed(i32, i32),
+    /// A light's brightness.
+    Brightness(String, i32, i32),
+    /// A light's colour.
+    Hue(String, i32, i32),
+}
+
+/// The ready colours: white, then around the wheel.
+const SWATCHES: [u32; 9] =
+    [0x00FF_FFFF, 0x0000_00FF, 0x0000_80FF, 0x0000_FFFF, 0x0000_FF00, 0x00FF_FF00, 0x00FF_0000, 0x00FF_0080, 0x00FF_00FF];
 
 impl OptionHit {
     fn rect(&self) -> RECT {
         match *self {
             OptionHit::Speed { rect, .. } | OptionHit::Precision(rect) | OptionHit::Disconnect(rect) | OptionHit::Remove(rect) => rect,
+            OptionHit::LightPower(rect)
+            | OptionHit::Brightness { rect, .. }
+            | OptionHit::Swatch { rect, .. }
+            | OptionHit::Hue { rect, .. }
+            | OptionHit::Effect { rect, .. } => rect,
         }
     }
 }
@@ -405,7 +442,9 @@ thread_local! {
     /// command bar stay put).
     static LIST_SCROLL: Cell<i32> = const { Cell::new(0) };
     /// The pointer-speed slider's track (left, right) while its thumb is being dragged.
-    static SLIDER_DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static SLIDER_DRAG: RefCell<Option<SliderDrag>> = const { RefCell::new(None) };
+    /// The lights of the "Lighting" section (`set_lights`).
+    static LIGHTS: RefCell<Vec<Light>> = const { RefCell::new(Vec::new()) };
     /// The open icon picker, its buttons and card (for hit tests) and its search box's place.
     static PICKER: RefCell<Option<IconPicker>> = const { RefCell::new(None) };
     static PICKER_HITS: Cell<Vec<PickHit>> = const { Cell::new(Vec::new()) };
@@ -513,7 +552,7 @@ pub fn close() {
     if !hwnd.is_invalid() {
         destroy_edit(false);
         ROW_DRAG.with(|d| *d.borrow_mut() = None);
-        SLIDER_DRAG.set(None);
+        finish_slide();
         INSERT_Y.set(-1);
         close_settings_panel();
         unsafe {
@@ -730,7 +769,7 @@ fn content_height(readings: &[DeviceStatus], audio: &HashMap<String, DeviceAudio
             readings.iter().filter(|r| row_shown(r)).partition(|r| group_of(r) == OFFLINE_GROUP);
         online.iter().map(|r| row_height(audio, r)).sum::<i32>() + offline_shown(offline.iter().map(|r| row_height(audio, r)).sum())
     };
-    s(HEADER) + group_count(readings) * s(GROUP_H) + rows + s(FOOTER)
+    s(HEADER) + group_count(readings) * s(GROUP_H) + rows + lights_height() + s(FOOTER)
 }
 
 /// The flyout's size; taller while the icon picker needs more room than the list gives it, but
@@ -765,9 +804,42 @@ fn max_list_scroll(client_h: i32) -> i32 {
 
 /// A device row, with its options under it while they are unfolded.
 fn row_height(audio: &HashMap<String, DeviceAudio>, reading: &DeviceStatus) -> i32 {
-    let shown = FOLD_ANIM.with(|anim| anim.borrow().as_ref().filter(|(key, _, _)| *key == reading.key).map(|(_, part, _)| *part));
-    let part = shown.unwrap_or(if expanded(&reading.key) { 1.0 } else { 0.0 });
-    s(ROW) + (options_height(audio, reading) as f32 * part).round() as i32
+    s(ROW) + (options_height(audio, reading) as f32 * unfolded_part(&reading.key)).round() as i32
+}
+
+/// How much of the options of the row `key` shows (0-1).
+fn unfolded_part(key: &str) -> f32 {
+    let shown = FOLD_ANIM.with(|anim| anim.borrow().as_ref().filter(|(k, _, _)| k == key).map(|(_, part, _)| *part));
+    shown.unwrap_or(if expanded(key) { 1.0 } else { 0.0 })
+}
+
+/// Effect buttons in one line: four are two lines of two, so that longer names fit.
+fn effect_columns(light: &Light) -> i32 {
+    if light.effects.len() == 4 { 2 } else { 3 }
+}
+
+/// A light's options: brightness, ready colours, any colour, effects.
+fn light_options_height(light: &Light) -> i32 {
+    (3 + (light.effects.len() as i32 + effect_columns(light) - 1) / effect_columns(light)) * s(AUDIO_ROW)
+}
+
+fn light_row_height(light: &Light) -> i32 {
+    s(ROW) + (light_options_height(light) as f32 * unfolded_part(&light.key)).round() as i32
+}
+
+/// The rows of the "Lighting" section: all lights at once, then each.
+fn light_rows() -> Vec<Light> {
+    LIGHTS.with(|l| {
+        let lights = l.borrow();
+        let all = lighting::all_row(&lights).map(|row| Light { name: tr("All lights"), ..row });
+        all.into_iter().chain(lights.iter().cloned()).collect()
+    })
+}
+
+/// The whole "Lighting" section: its header and rows; nothing without lights.
+fn lights_height() -> i32 {
+    let rows = light_rows();
+    if rows.is_empty() { 0 } else { s(GROUP_H) + rows.iter().map(light_row_height).sum::<i32>() }
 }
 
 /// Whether the device has options to unfold: the headphones / microphone buttons, the mouse's.
@@ -937,13 +1009,21 @@ fn content_width(anchor: POINT, readings: &[DeviceStatus], audio: &HashMap<Strin
                 pill_width(measure_text(hdc, &output_label(reading))) + s(PILL_GAP) + pill_width(measure_text(hdc, &tr("Microphone")));
             audio_need = audio_need.max(s(PAD) + pills + s(PAD));
         }
+        // Lights: icon, name, chevron and switch.
+        let _ = SelectObject(hdc, title.into());
+        let light_need = light_rows()
+            .iter()
+            .map(|light| measure_text(hdc, &light.name))
+            .max()
+            .map_or(0, |name| text_column() + name + s(EYE_GAP) + s(EYE_SIZE) + s(EYE_GAP) + s(40) + s(PAD));
+        let _ = SelectObject(hdc, body.into());
         // The icon picker's "Detect automatically" button: icon and label with a gap either side.
         let picker_need = 2 * s(PAD) + 2 * s(PICKER_INSET) + footer_button_width(measure_text(hdc, &tr("Detect automatically")));
         let _ = DeleteObject(title.into());
         let _ = DeleteObject(body.into());
         let _ = ReleaseDC(None, hdc);
         let device_need = fixed + device_longest;
-        let want = device_need.max(footer_need).max(audio_need).max(picker_need).max(s(MIN_WIDTH));
+        let want = device_need.max(footer_need).max(audio_need).max(light_need).max(picker_need).max(s(MIN_WIDTH));
         want.min(max_client).max(s(280))
     }
 }
@@ -1366,6 +1446,7 @@ fn render(memory: HDC, client: RECT, view: &View) -> (Vec<RowHit>, Vec<TipHit>) 
                 kind_icon: None,
                 fold: None,
                 options: Vec::new(),
+                light: None,
             });
             y += s(ROW);
         }
@@ -1374,10 +1455,16 @@ fn render(memory: HDC, client: RECT, view: &View) -> (Vec<RowHit>, Vec<TipHit>) 
         let mut picker_at: Option<(RECT, DeviceStatus)> = None;
         // While "Disconnected devices" folds or unfolds, its rows show only down to here.
         let mut offline_clip: Option<(i32, i32)> = None;
+        let mut lights_drawn = false;
         for (index, reading) in readings.iter().enumerate() {
             let group = group_of(reading);
             if previous_group != Some(group) {
                 previous_group = Some(group);
+                // "Lighting" goes between the devices in use and "Disconnected devices".
+                if group == OFFLINE_GROUP {
+                    y = draw_lights(memory, title, body, group_font, y, client.right, hover, &mut hits, &mut tips);
+                    lights_drawn = true;
+                }
                 if group == OFFLINE_GROUP && OFFLINE_ANIM.get().is_some() {
                     let start = y + s(GROUP_H);
                     let rows: i32 = readings.iter().filter(|r| group_of(r) == OFFLINE_GROUP).map(|r| row_height(audio, r)).sum();
@@ -1407,6 +1494,7 @@ fn render(memory: HDC, client: RECT, view: &View) -> (Vec<RowHit>, Vec<TipHit>) 
                         kind_icon: None,
                         fold: None,
                         options: Vec::new(),
+                        light: None,
                     });
                 } else {
                     draw_group_header(memory, group_font, y, &tr(GROUPS[group]));
@@ -1540,6 +1628,7 @@ fn render(memory: HDC, client: RECT, view: &View) -> (Vec<RowHit>, Vec<TipHit>) 
                 kind_icon,
                 fold,
                 options: option_hits,
+                light: None,
             });
             let _ = index;
             y += row_h;
@@ -1549,6 +1638,9 @@ fn render(memory: HDC, client: RECT, view: &View) -> (Vec<RowHit>, Vec<TipHit>) 
             y = bottom;
             hits.retain(|hit| hit.top < bottom);
             tips.retain(|tip| tip.rect.top < bottom);
+        }
+        if !lights_drawn {
+            y = draw_lights(memory, title, body, group_font, y, client.right, hover, &mut hits, &mut tips);
         }
         let _ = RestoreDC(memory, list_clip);
         // Rows scrolled out of sight keep their places in the list (hover goes by index) but
@@ -1710,6 +1802,7 @@ fn draw_header(hdc: HDC, title: HFONT, _icons: HFONT, width: i32, hits: &mut Vec
             kind_icon: None,
             fold: None,
             options: Vec::new(),
+            light: None,
         });
         hits.push(RowHit {
             top: 0,
@@ -1726,6 +1819,7 @@ fn draw_header(hdc: HDC, title: HFONT, _icons: HFONT, width: i32, hits: &mut Vec
             kind_icon: None,
             fold: None,
             options: Vec::new(),
+            light: None,
         });
         tips.push(TipHit { rect: pin, tip: if PINNED.get() { tr("Unpin") } else { tr("Pin") } });
         tips.push(TipHit { rect: close, tip: tr("Close") });
@@ -1816,6 +1910,7 @@ fn draw_footer(hdc: HDC, body: HFONT, _icons: HFONT, y: i32, width: i32, hits: &
                 kind_icon: None,
                 fold: None,
                 options: Vec::new(),
+                light: None,
             });
         }
     }
@@ -2082,6 +2177,366 @@ fn disconnect_device(key: &str) {
     });
 }
 
+/// The ends of a slider's track between `start` and `right` (its thumb stays inside them).
+fn slider_track(start: i32, right: i32) -> (i32, i32) {
+    let thumb = s(20);
+    (start + thumb / 2, right - thumb / 2)
+}
+
+/// The WinUI slider: a track with its part up to `x` in the accent colour and a thumb there.
+/// Returns its hit area.
+fn draw_slider(hdc: HDC, (left, right): (i32, i32), c: i32, x: i32, hover: Option<RECT>, dragged: bool, surface: u32) -> RECT {
+    let accent = crate::theme::chrome_accent().0;
+    let track_h = s(4);
+    let track = |l: i32, r: i32| RECT { left: l, top: c - track_h / 2, right: r, bottom: c - track_h / 2 + track_h };
+    crate::fluent::fill_round(hdc, track(left - track_h / 2, right + track_h / 2), track_h / 2, on_surface(theme().divider, surface));
+    crate::fluent::fill_round(hdc, track(left - track_h / 2, x), track_h / 2, accent);
+    draw_thumb(hdc, (left, right), c, x, accent, hover, dragged, surface)
+}
+
+/// A slider's thumb at `x`: a ring in the control colour around a dot in `color` that grows under
+/// the pointer and while dragged. Returns the slider's hit area.
+fn draw_thumb(hdc: HDC, (left, right): (i32, i32), c: i32, x: i32, color: u32, hover: Option<RECT>, dragged: bool, surface: u32) -> RECT {
+    let palette = theme();
+    let thumb = s(20);
+    let rect =
+        RECT { left: left - thumb / 2, top: c - thumb / 2 - s(PAIR_GAP), right: right + thumb / 2, bottom: c + thumb / 2 + s(PAIR_GAP) };
+    let knob = RECT { left: x - thumb / 2, top: c - thumb / 2, right: x - thumb / 2 + thumb, bottom: c - thumb / 2 + thumb };
+    crate::fluent::outline_round(hdc, knob, thumb / 2, on_surface(palette.card_hover, surface), on_surface(palette.divider, surface));
+    let dot = if hover == Some(rect) || dragged { s(14) } else { s(12) };
+    let dot_rect = RECT { left: x - dot / 2, top: c - dot / 2, right: x - dot / 2 + dot, bottom: c - dot / 2 + dot };
+    crate::fluent::fill_round(hdc, dot_rect, dot / 2, color);
+    rect
+}
+
+/// The colour wheel as a slider's track. Between two of its six pure colours only one channel
+/// changes, so six gradients draw it exactly.
+fn draw_hue_track(hdc: HDC, (left, right): (i32, i32), c: i32) {
+    let half = s(8) / 2;
+    // Red at both ends, rounded like the other sliders' tracks.
+    let ends = RECT { left: left - half, top: c - half, right: right + half, bottom: c + half };
+    crate::fluent::fill_round(hdc, ends, half, lighting::hue_color(0));
+    let corner = |step: i32, y: i32| {
+        let [r, g, b] = [0, 8, 16].map(|shift| ((lighting::hue_color(step as u16 * 60) >> shift & 0xFF) as u16) << 8);
+        TRIVERTEX { x: left + (right - left) * step / 6, y, Red: r, Green: g, Blue: b, Alpha: 0 }
+    };
+    for step in 0..6 {
+        let corners = [corner(step, c - half), corner(step + 1, c + half)];
+        let mesh = GRADIENT_RECT { UpperLeft: 0, LowerRight: 1 };
+        unsafe {
+            let _ = GradientFill(hdc, &corners, &raw const mesh as *const _, 1, GRADIENT_FILL_RECT_H);
+        }
+    }
+}
+
+/// The "Lighting" section from `y`: its header, then a row per light. Returns where it ends.
+fn draw_lights(
+    hdc: HDC,
+    title: HFONT,
+    body: HFONT,
+    group_font: HFONT,
+    mut y: i32,
+    client_w: i32,
+    hover: usize,
+    hits: &mut Vec<RowHit>,
+    tips: &mut Vec<TipHit>,
+) -> i32 {
+    let lights = light_rows();
+    if lights.is_empty() {
+        return y;
+    }
+    draw_group_header(hdc, group_font, y, &tr("Lighting"));
+    y += s(GROUP_H);
+    for light in &lights {
+        let row_h = light_row_height(light);
+        let hovered = hover == hits.len();
+        if hovered {
+            fill_hover(hdc, y, row_h, client_w);
+        }
+        let surface = if hovered { theme().hover } else { theme().bg };
+        let button = BUTTON_HOVER.get();
+        let mut options = Vec::new();
+        if row_h > s(ROW) {
+            unsafe {
+                let saved = SaveDC(hdc);
+                let _ = IntersectClipRect(hdc, 0, y, client_w, y + row_h);
+                let first_tip = tips.len();
+                options = draw_light_options(hdc, body, y + s(ROW), client_w, light, button, surface, tips);
+                let _ = RestoreDC(hdc, saved);
+                options.retain(|hit| hit.rect().bottom <= y + row_h);
+                let mut index = 0;
+                tips.retain(|tip| {
+                    index += 1;
+                    index <= first_tip || tip.rect.bottom <= y + row_h
+                });
+            }
+        }
+        let (power, fold) = draw_light(hdc, title, body, y, client_w, light, button);
+        tips.push(TipHit { rect: power, tip: if light.look.on { tr("Turn off") } else { tr("Turn on") } });
+        tips.push(TipHit { rect: fold, tip: if expanded(&light.key) { tr("Hide options") } else { tr("Show options") } });
+        options.push(OptionHit::LightPower(power));
+        hits.push(RowHit {
+            top: y,
+            bottom: y + row_h,
+            hoverable: true,
+            fold: Some(fold),
+            options,
+            light: Some(light.key.clone()),
+            ..Default::default()
+        });
+        y += row_h;
+    }
+    y
+}
+
+fn effect_label(effect: Effect) -> String {
+    match effect {
+        Effect::Solid => tr("Solid"),
+        Effect::Breathing => tr("Breathing"),
+        Effect::Rainbow => tr("Rainbow"),
+        Effect::Device => tr("Device default"),
+    }
+}
+
+/// What a light does, in words.
+fn light_status(light: &Light) -> String {
+    let look = light.look;
+    match (light.note, look.on, look.effect) {
+        (Note::Asleep, ..) => tr("Asleep"),
+        (Note::Overridden, true, _) => tr("Another program changed it"),
+        (_, false, _) => tr("Off"),
+        // The lights differ, or show their own lighting.
+        (_, true, Effect::Device) if light.kind == Kind::All => format!("{}%", look.brightness),
+        (_, true, Effect::Device) => effect_label(Effect::Device),
+        (_, true, effect) => format!("{} · {}%", effect_label(effect), look.brightness),
+    }
+}
+
+/// A light's row: icon, name, what it does, the chevron of its options and its switch. Returns
+/// the hit areas of the switch and the chevron.
+fn draw_light(hdc: HDC, title: HFONT, body: HFONT, y: i32, client_w: i32, light: &Light, hover: Option<RECT>) -> (RECT, RECT) {
+    let (name_y, status_y, _) = row_text(hdc, title, body, y);
+    let on = light.look.on;
+    let mid = y + s(ROW) / 2;
+    let pad = s(4);
+    let right = client_w - s(PAD);
+    let power = RECT { left: right - s(40) - pad, top: mid - s(10) - pad, right: right + pad, bottom: mid + s(10) + pad };
+    let glyph = s(EYE_SIZE);
+    let fold_x = right - s(40) - s(EYE_GAP) - glyph;
+    let fold = RECT { left: fold_x - pad, top: mid - glyph / 2 - pad, right: fold_x + glyph + pad, bottom: mid - glyph / 2 + glyph + pad };
+    let max = (fold_x - s(EYE_GAP) - text_column()).max(s(24));
+    let palette = theme();
+    let icon = match light.kind {
+        Kind::All => Icon::Light,
+        Kind::Device(kind) => kind.icon(),
+        Kind::Case => Icon::Board,
+    };
+    icons::draw_device(
+        hdc,
+        icon,
+        s(PAD),
+        y + (s(ROW) - s(DEVICE_ICON)) / 2,
+        s(DEVICE_ICON),
+        COLORREF(if on { palette.icon } else { palette.icon_muted }),
+    );
+    unsafe {
+        let _ = SelectObject(hdc, title.into());
+        SetTextColor(hdc, COLORREF(if on { palette.text } else { palette.text_muted }));
+        let name = fit_name(hdc, &light.name, max);
+        let _ = TextOutW(hdc, text_column(), name_y, &wide(&name));
+        let _ = SelectObject(hdc, body.into());
+        SetTextColor(hdc, COLORREF(if on { palette.text_secondary } else { palette.text_muted }));
+        let status = fit_name(hdc, &light_status(light), max);
+        let _ = TextOutW(hdc, text_column(), status_y, &wide(&status));
+    }
+    let chevron = if expanded(&light.key) { Icon::ChevronDown } else { Icon::ChevronRight };
+    icons::draw(hdc, chevron, fold_x, mid - glyph / 2, glyph, COLORREF(palette.icon));
+    crate::fluent::draw_toggle(hdc, right, mid, on, hover == Some(power), s);
+    (power, fold)
+}
+
+/// A light's options from `top`: brightness, ready colours, any colour, effects.
+fn draw_light_options(
+    hdc: HDC,
+    font: HFONT,
+    top: i32,
+    client_w: i32,
+    light: &Light,
+    hover: Option<RECT>,
+    surface: u32,
+    tips: &mut Vec<TipHit>,
+) -> Vec<OptionHit> {
+    let palette = theme();
+    let accent = crate::theme::chrome_accent().0;
+    let (left, right) = (s(PAD), client_w - s(PAD));
+    let center = |line: i32| top + line * s(AUDIO_ROW) + s(AUDIO_ROW) - s(PAD) - s(PILL_H) / 2;
+    let look = light.look;
+    // The colour shown now, if the light shows one.
+    let color = look.effect.has_color().then_some(look.color);
+    let drag = SLIDER_DRAG.with(|d| d.borrow().clone());
+    let mut hits = Vec::new();
+    unsafe {
+        let _ = SelectObject(hdc, font.into());
+        SetTextColor(hdc, COLORREF(palette.text));
+        let (brightness, colour) = (tr("Brightness"), tr("Colour"));
+        // Both sliders start in one column, after the longer label.
+        let start = left + measure_text(hdc, &brightness).max(measure_text(hdc, &colour)) + s(PAD);
+        let (l, r) = slider_track(start, right);
+
+        let c = center(0);
+        let _ = TextOutW(hdc, left, ui_fonts::cap_centered_y(hdc, c), &wide(&brightness));
+        let level = i32::from(look.brightness);
+        let dragged = matches!(&drag, Some(SliderDrag::Brightness(key, ..)) if *key == light.key);
+        let rect = draw_slider(hdc, (l, r), c, l + (r - l) * level / 100, hover, dragged, surface);
+        tips.push(TipHit { rect, tip: format!("{level}%") });
+        hits.push(OptionHit::Brightness { rect, left: l, right: r });
+
+        let c = center(1);
+        let _ = TextOutW(hdc, left, ui_fonts::cap_centered_y(hdc, c), &wide(&colour));
+        draw_hue_track(hdc, (l, r), c);
+        // White has no place on the wheel: its thumb waits at the start.
+        let hue = i32::from(lighting::color_hue(look.color).unwrap_or(0));
+        let dragged = matches!(&drag, Some(SliderDrag::Hue(key, ..)) if *key == light.key);
+        let rect = draw_thumb(hdc, (l, r), c, l + (r - l) * hue / 359, look.color, hover, dragged, surface);
+        hits.push(OptionHit::Hue { rect, left: l, right: r });
+
+        // The ready colours: round buttons spread from margin to margin.
+        let c = center(2);
+        let cell = s(PILL_H);
+        let last = SWATCHES.len() as i32 - 1;
+        for (i, &swatch) in SWATCHES.iter().enumerate() {
+            let x = left + i as i32 * (right - left - cell) / last;
+            let rect = RECT { left: x, top: c - cell / 2, right: x + cell, bottom: c - cell / 2 + cell };
+            let selected = color == Some(swatch);
+            let ring = if selected || hover == Some(rect) { palette.text } else { on_surface(palette.divider, surface) };
+            crate::fluent::outline_round(hdc, rect, cell / 2, if selected { surface } else { swatch }, ring);
+            if selected {
+                let inset = s(4);
+                let dot = RECT { left: rect.left + inset, top: rect.top + inset, right: rect.right - inset, bottom: rect.bottom - inset };
+                crate::fluent::outline_round(hdc, dot, cell / 2 - inset, swatch, on_surface(palette.divider, surface));
+            }
+            hits.push(OptionHit::Swatch { rect, color: swatch });
+        }
+
+        // Effects: equal buttons, the current one tonal accent like the icon picker's.
+        let base = on_surface(palette.button, surface);
+        let columns = effect_columns(light);
+        let width = (right - left - (columns - 1) * s(PILL_GAP)) / columns;
+        for (index, &effect) in light.effects.iter().enumerate() {
+            let c = center(3 + index as i32 / columns);
+            let x = left + (index as i32 % columns) * (width + s(PILL_GAP));
+            let rect = RECT { left: x, top: c - s(PILL_H) / 2, right: x + width, bottom: c + s(PILL_H) / 2 };
+            let (hovered, selected) = (hover == Some(rect), look.effect == effect);
+            let fill = match (selected, hovered) {
+                (true, _) => blend(base, accent, if hovered { 0.30 } else { 0.20 }),
+                (false, true) => on_surface(palette.card_hover, surface),
+                (false, false) => base,
+            };
+            let stroke = if selected { blend(base, accent, 0.35) } else { on_surface(palette.divider, surface) };
+            crate::fluent::outline_round(hdc, rect, s(4), fill, stroke);
+            let label = fit_name(hdc, &effect_label(effect), width - 2 * s(ICON_TEXT_GAP));
+            SetTextColor(hdc, COLORREF(if selected { accent } else { palette.text }));
+            let _ = TextOutW(hdc, x + (width - measure_text(hdc, &label)) / 2, ui_fonts::cap_centered_y(hdc, c), &wide(&label));
+            hits.push(OptionHit::Effect { rect, effect });
+        }
+    }
+    hits
+}
+
+/// The light option at `point`, with its light.
+fn light_hit_at(point: POINT) -> Option<(String, OptionHit)> {
+    let row = hit_row(point)?;
+    let key = row.light?;
+    row.options.into_iter().find(|hit| point_in_rect(point, hit.rect())).map(|hit| (key, hit))
+}
+
+/// The light whose name line is at `point`: a click there folds and unfolds its options.
+fn light_header_at(point: POINT) -> Option<String> {
+    let row = hit_row(point)?;
+    let fold = row.fold?;
+    row.light.filter(|_| point.y < (fold.top + fold.bottom + s(ROW)) / 2)
+}
+
+/// Shows the lights found; also called while the flyout is closed, for its next opening.
+pub fn set_lights(lights: &[Light]) {
+    // What the user is choosing right now is newer.
+    let choosing = SLIDER_DRAG.with(|d| matches!(*d.borrow(), Some(SliderDrag::Brightness(..) | SliderDrag::Hue(..))));
+    if choosing || LIGHTS.with(|l| *l.borrow() == lights) {
+        return;
+    }
+    let before = lights_height();
+    LIGHTS.with(|l| *l.borrow_mut() = lights.to_vec());
+    let window = WINDOW.get();
+    if window.is_invalid() {
+        return;
+    }
+    if lights_height() == before {
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+    } else {
+        // The rows below move: neither a rename field nor a dragged row would follow.
+        cancel_edit();
+        fit_to_content(window);
+    }
+}
+
+/// Changes a light, or all, and has the new looks shown.
+fn edit_light(window: HWND, key: &str, edit: Edit, settled: bool) {
+    let changed = LIGHTS.with(|l| {
+        let mut lights = l.borrow_mut();
+        let changed = lighting::edit(&mut lights, key, edit);
+        // The end of a drag counts even when its last step changed nothing.
+        let slid = settled && matches!(edit, Edit::Brightness(_) | Edit::Color(_));
+        let ends = |light: &&Light| slid && (key == lighting::ALL || light.key == key);
+        lights.iter().filter(ends).map(|light| (light.key.clone(), light.look)).chain(changed).collect::<Looks>()
+    });
+    if changed.is_empty() {
+        return;
+    }
+    emit(Action::SetLights { looks: changed, settled });
+    // A null window would repaint the whole desktop (tests have none).
+    if !window.is_invalid() {
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+    }
+}
+
+fn click_light(window: HWND, key: &str, hit: OptionHit) {
+    let edit = match hit {
+        OptionHit::LightPower(_) => {
+            let on = light_rows().iter().any(|light| light.key == key && light.look.on);
+            Edit::Power(!on)
+        }
+        OptionHit::Swatch { color, .. } => Edit::Color(color),
+        OptionHit::Effect { effect, .. } => Edit::Effect(effect),
+        _ => return,
+    };
+    edit_light(window, key, edit, true);
+}
+
+/// Moves the slider being dragged to `x`; `save` on release.
+fn slide(window: HWND, x: i32, drag: &SliderDrag, save: bool) {
+    let at = |left: i32, right: i32, max: i32| ((x - left).clamp(0, right - left) * max + (right - left) / 2) / (right - left).max(1);
+    match drag {
+        SliderDrag::Speed(left, right) => slide_speed(window, x, (*left, *right), save),
+        SliderDrag::Brightness(key, left, right) => edit_light(window, key, Edit::Brightness(at(*left, *right, 100) as u8), save),
+        SliderDrag::Hue(key, left, right) => {
+            edit_light(window, key, Edit::Color(lighting::hue_color(at(*left, *right, 359) as u16)), save);
+        }
+    }
+}
+
+/// The flyout closes under a dragged slider: the last value stays.
+fn finish_slide() {
+    let Some(SliderDrag::Brightness(key, ..) | SliderDrag::Hue(key, ..)) = SLIDER_DRAG.take() else { return };
+    let looks: Looks = LIGHTS.with(|l| {
+        l.borrow().iter().filter(|light| key == lighting::ALL || light.key == key).map(|light| (light.key.clone(), light.look)).collect()
+    });
+    emit(Action::SetLights { looks, settled: true });
+}
+
 fn draw_mouse_options(
     hdc: HDC,
     font: HFONT,
@@ -2107,33 +2562,11 @@ fn draw_mouse_options(
         let label = tr("Pointer speed");
         SetTextColor(hdc, COLORREF(palette.text));
         let _ = TextOutW(hdc, left, ui_fonts::cap_centered_y(hdc, c), &wide(&label));
-        let thumb = s(20);
-        let track_left = left + measure_text(hdc, &label) + s(PAD) + thumb / 2;
-        let track_right = right - thumb / 2;
+        let start = left + measure_text(hdc, &label) + s(PAD);
+        let (track_left, track_right) = slider_track(start, right);
         let x = gearbar::pointer::speed_x(pointer.speed, track_left, track_right);
-        let track_h = s(4);
-        let track = |l: i32, r: i32| RECT { left: l, top: c - track_h / 2, right: r, bottom: c - track_h / 2 + track_h };
-        crate::fluent::fill_round(
-            hdc,
-            track(track_left - track_h / 2, track_right + track_h / 2),
-            track_h / 2,
-            on_surface(palette.divider, surface),
-        );
-        crate::fluent::fill_round(hdc, track(track_left - track_h / 2, x), track_h / 2, accent);
-        let rect = RECT {
-            left: track_left - thumb / 2,
-            top: c - thumb / 2 - s(PAIR_GAP),
-            right: track_right + thumb / 2,
-            bottom: c + thumb / 2 + s(PAIR_GAP),
-        };
-        // The WinUI thumb: a ring in the control colour around an accent dot that grows under the
-        // pointer and while dragged.
-        let active = hover == Some(rect) || SLIDER_DRAG.get().is_some();
-        let knob = RECT { left: x - thumb / 2, top: c - thumb / 2, right: x - thumb / 2 + thumb, bottom: c - thumb / 2 + thumb };
-        crate::fluent::outline_round(hdc, knob, thumb / 2, on_surface(palette.card_hover, surface), on_surface(palette.divider, surface));
-        let dot = if active { s(14) } else { s(12) };
-        let dot_rect = RECT { left: x - dot / 2, top: c - dot / 2, right: x - dot / 2 + dot, bottom: c - dot / 2 + dot };
-        crate::fluent::fill_round(hdc, dot_rect, dot / 2, accent);
+        let dragged = SLIDER_DRAG.with(|d| matches!(*d.borrow(), Some(SliderDrag::Speed(..))));
+        let rect = draw_slider(hdc, (track_left, track_right), c, x, hover, dragged, surface);
         tips.push(TipHit { rect, tip: format!("{} · {}", trf("Speed {value} of 20", &[("value", &pointer.speed.to_string())]), system) });
         hits.push(OptionHit::Speed { rect, left: track_left, right: track_right });
 
@@ -2175,7 +2608,7 @@ fn option_hit_at(point: POINT) -> Option<OptionHit> {
 /// The options chevron at `point`, with its device.
 fn fold_hit_at(point: POINT) -> Option<String> {
     let row = hit_row(point)?;
-    row.fold.filter(|rect| point_in_rect(point, *rect)).and(row.device_key)
+    row.fold.filter(|rect| point_in_rect(point, *rect)).and(row.device_key.or(row.light))
 }
 
 /// The "Disconnected devices" section's fold animation's id among `anim`'s.
@@ -2492,6 +2925,9 @@ fn row_top_of(readings: &[DeviceStatus], audio: &HashMap<String, DeviceAudio>, k
         let group = group_of(reading);
         if previous_group != Some(group) {
             previous_group = Some(group);
+            if group == OFFLINE_GROUP {
+                y += lights_height();
+            }
             y += s(GROUP_H);
         }
         if !row_shown(reading) {
@@ -3383,7 +3819,7 @@ fn close_if_clicked_outside() {
         }
         // Never dismiss mid-drag — the cursor often leaves the card while reordering a row or
         // pulling a slider to its end.
-        if dragging_row() || SLIDER_DRAG.get().is_some() {
+        if dragging_row() || SLIDER_DRAG.with(|d| d.borrow().is_some()) {
             return;
         }
         if editing() {
@@ -4406,13 +4842,13 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                 let mut track =
                     TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut track);
-                if let Some(track) = SLIDER_DRAG.get() {
+                if let Some(drag) = SLIDER_DRAG.with(|d| d.borrow().clone()) {
                     // The release can be lost to another window: end the drag here then.
                     let held = wparam.0 & 0x0001 != 0; // MK_LBUTTON
                     if !held {
                         SLIDER_DRAG.set(None);
                     }
-                    slide_speed(window, point.x, track, !held);
+                    slide(window, point.x, &drag, !held);
                     crate::tooltip::hide();
                 } else if ROW_DRAG.with(|d| d.borrow().is_some()) {
                     let _ = update_row_drag(window, point);
@@ -4458,10 +4894,19 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                             || row.kind_icon.is_some_and(|r| point_in_rect(point, r))
                             || row.fold.is_some_and(|r| point_in_rect(point, r));
                         let option = row.options.iter().copied().find(|hit| point_in_rect(point, hit.rect()));
-                        if let Some(OptionHit::Speed { left, right, .. }) = option {
+                        let slider = match (option, &row.light) {
+                            (Some(OptionHit::Speed { left, right, .. }), _) => Some(SliderDrag::Speed(left, right)),
+                            (Some(OptionHit::Brightness { left, right, .. }), Some(key)) => {
+                                Some(SliderDrag::Brightness(key.clone(), left, right))
+                            }
+                            (Some(OptionHit::Hue { left, right, .. }), Some(key)) => Some(SliderDrag::Hue(key.clone(), left, right)),
+                            _ => None,
+                        };
+                        if let Some(drag) = slider {
                             // The slider follows the pointer from the press on.
-                            SLIDER_DRAG.set(Some((left, right)));
-                            slide_speed(window, point.x, (left, right), false);
+                            SLIDER_DRAG.with(|d| *d.borrow_mut() = Some(drag.clone()));
+                            let _ = SetCapture(window);
+                            slide(window, point.x, &drag, false);
                             LRESULT(0)
                         } else if let Some(key) = row.device_key.clone() {
                             if on_pencil || on_eye || on_audio || option.is_some() {
@@ -4504,10 +4949,10 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONUP if SLIDER_DRAG.get().is_some() => {
-                // Release: keep the speed in Windows' settings and tell other programs.
-                if let Some(track) = SLIDER_DRAG.take() {
-                    slide_speed(window, client_point(lparam).x, track, true);
+            WM_LBUTTONUP if SLIDER_DRAG.with(|d| d.borrow().is_some()) => {
+                // Release: keep the value.
+                if let Some(drag) = SLIDER_DRAG.take() {
+                    slide(window, client_point(lparam).x, &drag, true);
                 }
                 LRESULT(0)
             }
@@ -4628,6 +5073,12 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                         click_audio(window, &key, hit);
                         LRESULT(0)
                     } else if let Some(key) = fold_hit_at(point) {
+                        toggle_options(window, key);
+                        LRESULT(0)
+                    } else if let Some((key, hit)) = light_hit_at(point) {
+                        click_light(window, &key, hit);
+                        LRESULT(0)
+                    } else if let Some(key) = light_header_at(point) {
                         toggle_options(window, key);
                         LRESULT(0)
                     } else if let (Some(OptionHit::Disconnect(_)), Some(key)) =
@@ -6420,6 +6871,114 @@ mod tests {
             assert_eq!(options.len(), 2);
         });
         EXPANDED.with(|set| set.borrow_mut().clear());
+        DPI.set(96);
+    }
+
+    /// The "Lighting" section between the devices in use and "Disconnected devices": folded, one
+    /// light unfolded, half unfolded, scrolled.
+    #[test]
+    fn lighting_section_renders() {
+        DPI.set(144);
+        let view = sample_view();
+        VIEW.with(|v| *v.borrow_mut() = Some(view.clone()));
+        EXPANDED.with(|set| set.borrow_mut().clear());
+        let without = content_height(&view.readings, &view.audio);
+        LIGHTS.with(|l| *l.borrow_mut() = lighting::sample());
+        let folded = content_height(&view.readings, &view.audio);
+        assert_eq!(folded, without + s(GROUP_H) + 4 * s(ROW));
+        let key = "light:keyboard";
+        let width = s(402);
+        OFFLINE_OPEN.set(true);
+        for (name, part, light) in [("folded", 0.0, false), ("half", 0.5, false), ("open", 1.0, false), ("open-light", 1.0, true)] {
+            crate::theme::set_light(light);
+            FOLD_ANIM.with(|a| *a.borrow_mut() = Some((key.into(), part, true)));
+            EXPANDED.with(|set| {
+                set.borrow_mut().insert(key.into());
+            });
+            let height = content_height(&view.readings, &view.audio);
+            render_to(&format!("flyout-lights-{name}"), width, height, |memory, client| {
+                let (hits, tips) = render(memory, client, &view);
+                // Layout and hits agree: the command bar starts where the list ends.
+                assert_eq!(hits.last().unwrap().top, height - s(FOOTER));
+                assert_eq!(hits.len(), 2 + view.readings.len() + 1 + 4 + 3);
+                for pair in hits.windows(2).filter(|p| p[1].light.is_some() || p[0].light.is_some()) {
+                    assert!(pair[1].top >= pair[0].bottom || pair[0].chrome.is_some());
+                }
+                let rows: Vec<&RowHit> = hits.iter().filter(|h| h.light.is_some()).collect();
+                assert_eq!(rows.len(), 4);
+                assert!(rows.iter().all(|r| r.device_key.is_none() && r.action.is_none() && r.fold.is_some()));
+                let options = rows[1].options.len();
+                assert_eq!(options == 1 + 2 + SWATCHES.len() + 3, part == 1.0, "{name}: {options}");
+                assert!(rows.iter().all(|r| r.options.iter().all(|o| o.rect().bottom <= r.bottom && o.rect().top >= r.top)));
+                assert!(tips.iter().any(|t| t.rect == rows[1].fold.unwrap()));
+                // The picker's row lookup agrees with the painted rows under the section.
+                for hit in hits.iter().filter(|h| h.device_key.is_some()) {
+                    assert_eq!(row_top_of(&view.readings, &view.audio, hit.device_key.as_deref().unwrap()), Some(hit.top));
+                }
+                // Hit testing as the window procedure does it.
+                HITS.set(hits.clone());
+                let mid = |r: RECT| POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+                assert_eq!(fold_hit_at(mid(rows[1].fold.unwrap())).as_deref(), Some(key));
+                for row in &rows {
+                    for option in &row.options {
+                        assert!(light_hit_at(mid(option.rect())).is_some_and(|(k, h)| Some(k) == row.light && h == *option));
+                        assert!(option_hit_at(mid(option.rect())) == Some(*option), "hovers");
+                    }
+                    assert!(device_index_at(row.top + 1).is_none(), "not a drag target");
+                    assert!(!is_settings_row(mid(row.fold.unwrap())));
+                }
+            });
+        }
+        FOLD_ANIM.with(|a| *a.borrow_mut() = None);
+        // Scrolled: nothing of the section reacts under the header or the command bar.
+        let height = content_height(&view.readings, &view.audio) - s(200);
+        LIST_SCROLL.set(s(120));
+        render_to("flyout-lights-scrolled", width, height, |memory, client| {
+            let (hits, _) = render(memory, client, &view);
+            for hit in hits.iter().filter(|h| h.light.is_some()) {
+                assert!(hit.top >= s(HEADER) && hit.bottom <= height - s(FOOTER));
+            }
+        });
+        // The narrowest flyout still fits every swatch.
+        LIST_SCROLL.set(0);
+        let height = content_height(&view.readings, &view.audio);
+        render_to("flyout-lights-narrow", s(MIN_WIDTH), height, |memory, client| {
+            let (hits, _) = render(memory, client, &view);
+            let swatches: Vec<RECT> =
+                hits.iter().flat_map(|h| h.options.iter()).filter(|o| matches!(o, OptionHit::Swatch { .. })).map(|o| o.rect()).collect();
+            assert!(swatches.windows(2).all(|p| p[1].left - p[0].right >= s(PAIR_GAP)));
+        });
+        // All rows unfolded, one with two lines of effects, one asleep and one taken over.
+        EXPANDED.with(|set| set.borrow_mut().extend(["light:*", "light:case"].map(String::from)));
+        LIGHTS.with(|l| {
+            let mut lights = l.borrow_mut();
+            lights[0].look.color = 0x0000_FF00;
+            (lights[0].note, lights[1].note) = (Note::Overridden, Note::Asleep);
+        });
+        let height = content_height(&view.readings, &view.audio);
+        render_to("flyout-lights-all", width, height, |memory, client| {
+            let (hits, _) = render(memory, client, &view);
+            assert_eq!(hits.last().unwrap().top, height - s(FOOTER));
+            let of = |key: &str| hits.iter().find(|h| h.light.as_deref() == Some(key)).unwrap();
+            assert_eq!(of("light:case").options.iter().filter(|o| matches!(o, OptionHit::Effect { .. })).count(), 4);
+            // A click on the name line folds, one between the options does not.
+            HITS.set(hits.clone());
+            let row = of(lighting::ALL);
+            assert_eq!(light_header_at(POINT { x: s(80), y: row.top + 1 }).as_deref(), Some(lighting::ALL));
+            assert_eq!(light_header_at(POINT { x: s(80), y: row.top + s(ROW) + 1 }), None);
+        });
+        // The slider maps both ways, without a window.
+        for level in 1..=100 {
+            let (l, r) = (100, 500);
+            slide(HWND::default(), l + (r - l) * level / 100, &SliderDrag::Brightness(key.into(), l, r), false);
+            assert_eq!(i32::from(LIGHTS.with(|x| x.borrow()[0].look.brightness)), level);
+        }
+        LIGHTS.with(|l| l.borrow_mut().clear());
+        EXPANDED.with(|set| set.borrow_mut().clear());
+        OFFLINE_OPEN.set(false);
+        HITS.set(Vec::new());
+        VIEW.with(|v| *v.borrow_mut() = None);
+        crate::theme::set_light(false);
         DPI.set(96);
     }
 

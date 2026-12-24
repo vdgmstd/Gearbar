@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use gearbar::lighting::{Look, Looks};
 use gearbar::util::{reg_delete_value, reg_get_string, reg_set_string};
 use serde_json::{Map, Value, json};
 
@@ -91,6 +92,8 @@ pub struct Preferences {
     pub mic_allowed: BTreeSet<String>,
     /// Microphones the fix turned off; allowed again when the fix is switched off.
     pub mic_blocked: BTreeSet<String>,
+    /// The looks chosen for lights: most devices forget theirs without power.
+    pub lights: Looks,
 }
 
 impl Preferences {
@@ -157,6 +160,10 @@ impl Preferences {
             bt_sound_fix: json["bt_sound_fix"].as_bool().unwrap_or(false),
             mic_allowed: json["mic_allowed"].as_array().map(|items| strings(items)).unwrap_or_default(),
             mic_blocked: json["mic_blocked"].as_array().map(|items| strings(items)).unwrap_or_default(),
+            lights: json["lights"]
+                .as_object()
+                .map(|obj| obj.iter().filter_map(|(key, look)| Some((key.clone(), Look::from_json(look)?))).collect())
+                .unwrap_or_default(),
         };
         if !demo {
             crate::theme::set_light(preferences.light);
@@ -208,6 +215,7 @@ impl Preferences {
                 "bt_sound_fix": self.bt_sound_fix,
                 "mic_allowed": self.mic_allowed,
                 "mic_blocked": self.mic_blocked,
+                "lights": self.lights.iter().map(|(key, look)| (key.clone(), look.to_json())).collect::<Map<_, _>>(),
             })
             .to_string(),
         );
