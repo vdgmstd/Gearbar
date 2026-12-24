@@ -5,8 +5,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW, SetupDiOpenDeviceInterfaceW,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_ContainerId, DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST,
-    DEVPROP_TYPE_UINT32, DEVPROPTYPE,
+    DEVPKEY_Device_ContainerId, DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_FILETIME, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING,
+    DEVPROP_TYPE_STRING_LIST, DEVPROP_TYPE_UINT32, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::DEVPROPKEY;
 use windows::Win32::System::Com::StringFromGUID2;
@@ -20,6 +20,8 @@ pub const fn key(d1: u32, d2: u16, d3: u16, d4: [u8; 8], pid: u32) -> DEVPROPKEY
 
 /// Bluetooth battery level Windows reads over HFP / GATT Battery Service.
 pub const BT_BATTERY: DEVPROPKEY = key(0x104EA319, 0x6EE2, 0x4701, [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5], 2);
+/// When Windows last wrote `BT_BATTERY` (a FILETIME, UTC).
+pub const BT_BATTERY_TIME: DEVPROPKEY = key(0x104EA319, 0x6EE2, 0x4701, [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5], 7);
 pub const IS_CONNECTED: DEVPROPKEY = key(0x83DA6326, 0x97A6, 0x4088, [0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29], 15);
 pub const CLASS_OF_DEVICE: DEVPROPKEY = key(0x2BD67D8B, 0x8BEB, 0x48D5, [0x87, 0xE0, 0x6C, 0xDA, 0x34, 0x28, 0x04, 0x0A], 10);
 
@@ -114,6 +116,12 @@ impl DevNode<'_> {
     pub fn byte(&self, key: &DEVPROPKEY) -> Option<u8> {
         let mut buf = [0u8; 1];
         (self.raw(key, &mut buf)? == DEVPROP_TYPE_BYTE).then_some(buf[0])
+    }
+
+    /// A FILETIME property: 100 ns ticks since 1601-01-01 UTC.
+    pub fn filetime(&self, key: &DEVPROPKEY) -> Option<u64> {
+        let mut buf = [0u8; 8];
+        (self.raw(key, &mut buf)? == DEVPROP_TYPE_FILETIME).then_some(u64::from_le_bytes(buf))
     }
 
     pub fn u32(&self, key: &DEVPROPKEY) -> Option<u32> {

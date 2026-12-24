@@ -153,6 +153,19 @@ pub struct DeviceStatus {
     pub bt_address: Option<u64>,
     /// The icon the user picked for this device; None = the kind's icon.
     pub icon: Option<crate::icons::Icon>,
+    /// Why a connected device shows no level ("?"), when that is known.
+    pub no_level: Option<NoLevel>,
+}
+
+/// Why a connected device shows no level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoLevel {
+    /// Windows reads this Bluetooth device's level over its hands-free link, and that link is
+    /// down (its microphone is not allowed, or it is connected for stereo only): the level Windows
+    /// keeps is an old one.
+    MicOff,
+    /// The hands-free link has just come up; the device's own report has not arrived yet.
+    Waiting,
 }
 
 impl Default for DeviceStatus {
@@ -177,6 +190,7 @@ impl Default for DeviceStatus {
             hw: None,
             bt_address: None,
             icon: None,
+            no_level: None,
         }
     }
 }

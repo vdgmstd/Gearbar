@@ -14,7 +14,8 @@
 //!
 //! The input report is polled every 50 ms for up to 1.25 s, like Audeze's app does; Audeze HQ polls
 //! the same dongle and can take a reply, so the read is tried up to three times. No reply: the
-//! headset is off. No charging flag. Only this read is sent.
+//! headset is off. No charging flag. Only this read is sent. Right after power-on the headset answers
+//! 0 % until it has measured (HaloBattery, AudezeProvider.cs): a 0 is no reading.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, hex4, sleep_ms};
@@ -104,6 +105,11 @@ pub fn poll(ctx: &mut PollContext) {
         // "… Dongle": no headset linked (the dongle would answer its last value).
         let linked = !hid::product_string(c).to_lowercase().contains("dongle");
         let s = match linked.then(|| colls.iter().find_map(read)).flatten() {
+            // Not measured yet: nothing new this time (the last level stays).
+            Some(0) => {
+                ctx.claim(VID, pid);
+                continue;
+            }
             Some(level) => DeviceStatus { percent: level, ..base },
             None => DeviceStatus { connected: false, ..base },
         };

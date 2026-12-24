@@ -353,10 +353,12 @@ fn read_battery20(h: &Hidpp, idx: u8, pid: u16, s: &mut DeviceStatus) -> bool {
         let st = p[2];
         s.charging = (1..=4).contains(&st);
         s.full = st == 3;
-        s.percent = if p[0] <= 100 { p[0] as i32 } else { -1 };
-        if s.percent == 0 && st == 3 {
-            s.percent = 100;
-        }
+        // Level 0 means "not known" (Solaar's decipher_battery_status), 100 when reported full.
+        s.percent = match p[0] {
+            0 if st == 3 => 100,
+            1..=100 => p[0] as i32,
+            _ => -1,
+        };
         return true;
     }
     let f = h.feature_index(idx, 0x1001); // BATTERY_VOLTAGE

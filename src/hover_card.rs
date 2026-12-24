@@ -119,6 +119,8 @@ fn state_text(reading: &DeviceStatus) -> String {
         tr("asleep")
     } else if !reading.connected {
         tr("disconnected")
+    } else if let Some(why) = reading.no_level.filter(|_| reading.percent < 0) {
+        crate::flyout::no_level_text(why)
     } else if reading.full {
         tr("Fully charged")
     } else if !reading.via.is_empty() {

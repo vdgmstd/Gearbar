@@ -222,7 +222,8 @@ pub fn poll(ctx: &mut PollContext) {
             cable_present = true;
             cable = found;
         } else {
-            let s = match found {
+            // A level of 0 from the receiver: the mouse is off or out of range.
+            let s = match found.filter(|(level, _)| *level > 0) {
                 Some((level, power)) => DeviceStatus {
                     key: format!("ajazz139:{}:{}", hex4(vid), hex4(pid)),
                     name: name.into(),

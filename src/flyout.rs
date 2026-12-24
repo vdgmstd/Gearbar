@@ -1070,8 +1070,21 @@ fn status_line(reading: &DeviceStatus, low: bool) -> String {
     if reading.asleep {
         return eta;
     }
+    if reading.percent < 0
+        && let Some(why) = reading.no_level
+    {
+        return no_level_text(why);
+    }
     let base = if low { tr("Low battery") } else { tr("On battery") };
     format!("{base} · {eta}")
+}
+
+/// Why a connected device shows "?" instead of its level.
+pub fn no_level_text(why: gearbar::device::NoLevel) -> String {
+    match why {
+        gearbar::device::NoLevel::MicOff => tr("Level unknown: microphone is off"),
+        gearbar::device::NoLevel::Waiting => tr("waiting for battery level"),
+    }
 }
 
 fn icon_font(size: i32) -> HFONT {

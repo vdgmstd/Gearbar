@@ -466,3 +466,5 @@ For the wave and the scenes = 물결과 장면에 사용
 Key presses = 키 입력
 Keys flare up when you press them. GearBar does not store what you type. = 누른 키가 밝게 빛납니다. GearBar는 입력한 내용을 저장하지 않습니다.
 The scene's own colours = 장면 고유의 색
+Level unknown: microphone is off = 잔량 알 수 없음: 마이크 꺼짐
+waiting for battery level = 배터리 잔량 기다리는 중

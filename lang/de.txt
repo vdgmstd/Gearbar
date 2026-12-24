@@ -466,3 +466,5 @@ For the wave and the scenes = Für die Welle und die Szenen
 Key presses = Tastendruck
 Keys flare up when you press them. GearBar does not store what you type. = Tasten leuchten beim Drücken auf. GearBar speichert nicht, was Sie tippen.
 The scene's own colours = Eigene Farben der Szene
+Level unknown: microphone is off = Ladestand unbekannt: Mikrofon ist aus
+waiting for battery level = warte auf Ladestand
