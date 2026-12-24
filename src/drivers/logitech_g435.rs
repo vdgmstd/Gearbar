@@ -545,7 +545,7 @@ fn poll_acb(ctx: &mut PollContext) {
             full: charge.charging && percent(mv) >= 100,
             ..base
         },
-        Some(None) => DeviceStatus { connected: false, percent: 0, ..base },
+        Some(None) => DeviceStatus { connected: false, ..base },
         None => return,
     };
     ctx.add(s, VID, PID_ACB);

@@ -222,7 +222,7 @@ pub fn poll(ctx: &mut PollContext) {
         };
         let s = match read(first, rid) {
             Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
-            None => DeviceStatus { connected: false, percent: 0, ..base },
+            None => DeviceStatus { connected: false, ..base },
         };
         if let Some(existing) = ctx.out.iter_mut().find(|o| o.key == SHARED_KEY) {
             if s.connected && (!existing.connected || (s.charging && !existing.charging)) {

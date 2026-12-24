@@ -55,6 +55,8 @@ pub fn parse(r: &[u8], cable: bool) -> Option<Reading> {
 fn query(c: &HidColl, cable: bool) -> Option<Reading> {
     let d = HidDev::open_feature_only(c)?;
     let req = request();
+    // A sleeping mouse can answer "not reachable" first: only all tries saying so make it asleep.
+    let mut asleep = None;
     for attempt in 0..TRIES {
         if attempt > 0 {
             sleep_ms(GAP_MS);
@@ -63,11 +65,13 @@ fn query(c: &HidColl, cable: bool) -> Option<Reading> {
             return None;
         }
         sleep_ms(15);
-        if let Some(v) = d.get_feature_exact(REPORT_ID, LEN).and_then(|r| parse(&r, cable)) {
-            return Some(v);
+        match d.get_feature_exact(REPORT_ID, LEN).and_then(|r| parse(&r, cable)) {
+            Some(Reading::Asleep) => asleep = Some(Reading::Asleep),
+            Some(v) => return Some(v),
+            None => {}
         }
     }
-    None
+    asleep
 }
 
 pub fn poll(ctx: &mut PollContext) {

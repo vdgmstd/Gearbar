@@ -57,10 +57,14 @@ fn decode(r: &[u8]) -> Option<Status> {
     Some(s)
 }
 
+/// A new status on top of the known one: a charging report carries no level, so the last stays.
+fn on_top(known: Option<Status>, new: Status) -> Status {
+    Status { level: new.level.or(known.and_then(|k| k.level)), ..new }
+}
+
 fn remember(last: &mut Option<Status>, r: &[u8]) {
     let Some(new) = decode(r) else { return };
-    let old = last.unwrap_or_default();
-    *last = Some(Status { level: new.level.or(old.level), charging: new.charging, connected: new.connected });
+    *last = Some(on_top(*last, new));
 }
 
 /// Drains what the dongle has already queued. `first` waits a little longer at start-up.
@@ -101,8 +105,9 @@ fn poll_all(ctx: &mut PollContext, first_listen: bool) {
     let fresh = colls.iter().find_map(|c| listen(c, first_listen && known.is_none()));
     let status = {
         let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        // A drain that only heard "charging" keeps the level from earlier drains.
         if let Some(s) = fresh {
-            *guard = Some(s);
+            *guard = Some(on_top(*guard, s));
         }
         guard.unwrap_or_default()
     };
@@ -157,5 +162,18 @@ mod tests {
         assert_eq!(last, Some(Status { level: Some(50), charging: false, connected: true }));
         remember(&mut last, &report(70, 0));
         assert_eq!(last, Some(Status { level: Some(70), charging: false, connected: false }));
+    }
+
+    /// Each poll drains into a fresh status; one that only heard "charging" keeps the level the
+    /// earlier polls had (it used to come out with none: shown asleep the whole charge).
+    #[test]
+    fn a_drain_with_only_charging_keeps_the_known_level() {
+        let known = Some(Status { level: Some(40), charging: false, connected: true });
+        let mut drained = None;
+        remember(&mut drained, &report(LEVEL_CHARGING, FLAG_CONNECTED));
+        let drained = drained.unwrap();
+        assert_eq!(drained.level, None);
+        assert_eq!(on_top(known, drained), Status { level: Some(40), charging: true, connected: true });
+        assert_eq!(on_top(None, drained).level, None);
     }
 }

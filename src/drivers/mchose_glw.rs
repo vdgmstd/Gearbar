@@ -85,9 +85,12 @@ fn query(c: &HidColl) -> Option<(i32, bool)> {
 struct State {
     asked: Option<Instant>,
     last: Option<(i32, bool)>,
+    /// The last ask was answered. Between asks the keyboard stays as that ask found it: off until
+    /// one is answered again, not its last level shown as live.
+    answered: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { asked: None, last: None });
+static STATE: Mutex<State> = Mutex::new(State { asked: None, last: None, answered: false });
 
 pub fn poll(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, PID) {
@@ -101,15 +104,16 @@ pub fn poll(ctx: &mut PollContext) {
     let Some(first) = colls.first() else { return };
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let ask = st.asked.is_none_or(|t| t.elapsed() >= ASK_EVERY);
-    let mut fresh = None;
     if ask {
         st.asked = Some(Instant::now());
-        fresh = colls.iter().find_map(query);
+        let fresh = colls.iter().find_map(query);
+        st.answered = fresh.is_some();
         if fresh.is_some() {
             st.last = fresh;
         }
     }
     let Some((level, charging)) = st.last else { return }; // never answered
+    let answered = st.answered;
     drop(st);
     let base = DeviceStatus {
         key: "mchose:3837:3033".into(),
@@ -120,9 +124,8 @@ pub fn poll(ctx: &mut PollContext) {
         grace_sec: 1800,
         ..Default::default()
     };
-    // Asked now and no answer: keyboard off, asleep or busy (the app keeps the last level dimmed).
-    let s =
-        if ask && fresh.is_none() { DeviceStatus { connected: false, ..base } } else { DeviceStatus { percent: level, charging, ..base } };
+    // The last ask got no answer: keyboard off, asleep or busy (the app keeps the last level dimmed).
+    let s = if answered { DeviceStatus { percent: level, charging, ..base } } else { DeviceStatus { connected: false, ..base } };
     ctx.add(s, VID, PID);
 }
 
