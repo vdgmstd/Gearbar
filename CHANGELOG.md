@@ -7,6 +7,10 @@ matching GitHub release.
 
 ## [Unreleased]
 
+## [1.7.5] - 2026-12-24
+
+Honest battery levels: no more old or empty values shown as live, and Sony earbuds read over their own protocol.
+
 ### Added
 
 - **Sony headphones and earbuds over Bluetooth** read with Sony's own protocol, the one of the Headphones Connect app:
@@ -109,6 +113,7 @@ First public release of GearBar on GitHub: wireless device batteries right on th
 - README in English and Russian with screenshots and the device coverage table.
 - GPL-3.0-or-later `LICENSE` and a `NOTICE` crediting the author and the protocol references.
 
-[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.4...develop
+[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.5...develop
+[1.7.5]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.5
 [1.7.4]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.4
 [1.4.7]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.4.7
