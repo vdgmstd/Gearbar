@@ -306,12 +306,18 @@ impl PollContext {
     }
 }
 
-/// HKCU\Software\GearBar\IgnoreDevices: "VID:PID" pairs.
+/// HKCU\Software\GearBar\IgnoreDevices: "VID:PID" pairs, as the user wrote them.
+pub fn ignore_list() -> String {
+    crate::util::reg_get_string("Software\\GearBar", "IgnoreDevices").unwrap_or_default()
+}
+
+pub fn set_ignore_list(text: &str) -> bool {
+    crate::util::reg_set_string("Software\\GearBar", "IgnoreDevices", text)
+}
+
 fn ignored_devices() -> Vec<(u16, u16)> {
-    let Some(text) = crate::util::reg_get_string("Software\\GearBar", "IgnoreDevices") else {
-        return Vec::new();
-    };
-    text.split([',', ';', ' '])
+    ignore_list()
+        .split([',', ';', ' '])
         .filter_map(|p| {
             let (v, d) = p.trim().split_once(':')?;
             Some((u16::from_str_radix(v, 16).ok()?, u16::from_str_radix(d, 16).ok()?))
@@ -359,6 +365,11 @@ fn hid_collections(rescan: bool) -> Vec<HidColl> {
     *cache = Some(HidCache { at: std::time::Instant::now(), paths, colls: colls.clone() });
     drivers::sdi::forget_containers();
     colls
+}
+
+/// Every collection plugged in now (from the cache while nothing changed), for `crate::lighting`.
+pub fn all_collections() -> Vec<HidColl> {
+    hid_collections(false).into_iter().filter(|c| !is_ignored(c.vid, c.pid)).collect()
 }
 
 /// Collections of one (vid, pid) straight from the cache, ignoring the NEVER_TOUCH filter - for

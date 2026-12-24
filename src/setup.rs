@@ -1,7 +1,7 @@
 //! Unknown-device setup: guided capture, local profiles, and poll integration.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gearbar::device::{DeviceKind, DeviceStatus, PollContext};
@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 pub const CAPTURE_SECS: u64 = 20;
 const FEATURE_IDS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const FEATURE_LENGTHS: [usize; 3] = [8, 16, 32];
+/// Longer reports are not looked at.
+const MAX_REPORT: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct CapturedFrame {
@@ -44,8 +46,11 @@ pub struct DeviceProfile {
     pub device_kind: DeviceKind,
 }
 
+/// Its name in GearBar's folder.
+pub const FILE: &str = "device-profiles.json";
+
 fn profiles_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("GearBar").join("device-profiles.json"))
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("GearBar").join(FILE))
 }
 
 fn is_vendor(page: u16) -> bool {
@@ -55,63 +60,82 @@ fn is_input_busy(page: u16) -> bool {
     matches!(page, 0x01 | 0x07 | 0x0c | 0x0d)
 }
 
+/// The kinds of device a profile can have, and their names in the file.
+const KINDS: [(DeviceKind, &str); 5] = [
+    (DeviceKind::Other, "other"),
+    (DeviceKind::Mouse, "mouse"),
+    (DeviceKind::Headset, "headset"),
+    (DeviceKind::Keyboard, "keyboard"),
+    (DeviceKind::Gamepad, "gamepad"),
+];
+
+impl DeviceProfile {
+    pub fn from_json(row: &Value) -> Option<Self> {
+        let number = |name: &str| u16::try_from(row[name].as_u64()?).ok();
+        let kind = row["device_kind"].as_str().unwrap_or_default();
+        Some(Self {
+            key: row["key"].as_str()?.into(),
+            name: row["name"].as_str()?.into(),
+            vid: number("vid")?,
+            pid: number("pid")?,
+            page: number("page")?,
+            usage: number("usage").unwrap_or(0),
+            iface: row["iface"].as_i64().unwrap_or(-1) as i32,
+            kind: row["kind"].as_str().unwrap_or("input").into(),
+            report_id: row["report_id"].as_u64().and_then(|id| u8::try_from(id).ok()).unwrap_or(0),
+            offset: row["offset"].as_u64()? as usize,
+            scale: row["scale"].as_f64().unwrap_or(1.0),
+            device_kind: KINDS.iter().find(|(_, name)| *name == kind).map_or(DeviceKind::Other, |(kind, _)| *kind),
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "key": self.key, "name": self.name, "vid": self.vid, "pid": self.pid,
+            "page": self.page, "usage": self.usage, "iface": self.iface, "kind": self.kind,
+            "report_id": self.report_id, "offset": self.offset, "scale": self.scale,
+            "device_kind": KINDS.iter().find(|(kind, _)| *kind == self.device_kind).map_or("other", |(_, name)| *name),
+        })
+    }
+
+    /// Whether the wizard could have made it: a profile from a backup must not make GearBar read
+    /// what the wizard itself never touches.
+    pub fn is_sound(&self) -> bool {
+        matches!(self.kind.as_str(), "input" | "feature")
+            && !is_lighting(self.vid, self.page)
+            && if self.kind == "feature" {
+                !is_input_busy(self.page) && FEATURE_IDS.contains(&self.report_id)
+            } else {
+                is_vendor(self.page)
+            }
+            && self.offset < MAX_REPORT
+            && self.scale.is_finite()
+            && self.scale > 0.0
+    }
+}
+
 pub fn load_profiles() -> Vec<DeviceProfile> {
-    let Some(path) = profiles_path() else { return Vec::new() };
+    profiles_path().map(|path| load_file(&path)).unwrap_or_default()
+}
+
+pub fn load_file(path: &Path) -> Vec<DeviceProfile> {
     let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
     let mut bytes = Vec::new();
     if file.take(512 * 1024).read_to_end(&mut bytes).is_err() {
         return Vec::new();
     }
     let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&bytes) else { return Vec::new() };
-    rows.into_iter()
-        .filter_map(|row| {
-            Some(DeviceProfile {
-                key: row["key"].as_str()?.into(),
-                name: row["name"].as_str()?.into(),
-                vid: row["vid"].as_u64()? as u16,
-                pid: row["pid"].as_u64()? as u16,
-                page: row["page"].as_u64()? as u16,
-                usage: row["usage"].as_u64().unwrap_or(0) as u16,
-                iface: row["iface"].as_i64().unwrap_or(-1) as i32,
-                kind: row["kind"].as_str().unwrap_or("input").into(),
-                report_id: row["report_id"].as_u64().unwrap_or(0) as u8,
-                offset: row["offset"].as_u64()? as usize,
-                scale: row["scale"].as_f64().unwrap_or(1.0),
-                device_kind: match row["device_kind"].as_str().unwrap_or("other") {
-                    "mouse" => DeviceKind::Mouse,
-                    "headset" => DeviceKind::Headset,
-                    "keyboard" => DeviceKind::Keyboard,
-                    "gamepad" => DeviceKind::Gamepad,
-                    _ => DeviceKind::Other,
-                },
-            })
-        })
-        .collect()
+    rows.iter().filter_map(DeviceProfile::from_json).collect()
 }
 
-pub fn save_profiles(profiles: &[DeviceProfile]) -> bool {
-    let Some(path) = profiles_path() else { return false };
-    let rows: Vec<_> = profiles
-        .iter()
-        .map(|p| {
-            json!({
-                "key": p.key, "name": p.name, "vid": p.vid, "pid": p.pid,
-                "page": p.page, "usage": p.usage, "iface": p.iface, "kind": p.kind,
-                "report_id": p.report_id, "offset": p.offset, "scale": p.scale,
-                "device_kind": match p.device_kind {
-                    DeviceKind::Mouse => "mouse", DeviceKind::Headset => "headset",
-                    DeviceKind::Keyboard => "keyboard", DeviceKind::Gamepad => "gamepad",
-                    _ => "other",
-                },
-            })
-        })
-        .collect();
-    let Ok(bytes) = serde_json::to_vec_pretty(&rows) else { return false };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, bytes).is_ok() && gearbar::util::replace_file(&temporary, &path).is_ok()
+/// The contents of the profiles' file.
+pub fn encode(profiles: &[DeviceProfile]) -> Vec<u8> {
+    let rows: Value = profiles.iter().map(DeviceProfile::to_json).collect();
+    serde_json::to_vec_pretty(&rows).unwrap_or_default()
+}
+
+fn save_profiles(profiles: &[DeviceProfile]) -> bool {
+    profiles_path().is_some_and(|path| gearbar::util::write_file(&path, &encode(profiles)).is_ok())
 }
 
 pub fn upsert_profile(profile: DeviceProfile) -> bool {
@@ -137,6 +161,12 @@ fn frame_key(c: &HidColl, kind: &str, report_id: u8, bytes: &[u8]) -> String {
     )
 }
 
+/// Lamp arrays, and ITE's lighting chips on motherboards: no battery there, and reading an unknown
+/// report from such a chip is not known to be harmless.
+fn is_lighting(vid: u16, page: u16) -> bool {
+    page == 0x59 || vid == 0x048D
+}
+
 /// Captures distinct frames for [`CAPTURE_SECS`] seconds. Safe: no writes on mouse/keyboard/media collections.
 /// `on_progress` receives elapsed seconds (0..=CAPTURE_SECS) about once per second.
 pub fn capture(on_progress: Option<&dyn Fn(u32)>) -> Vec<CapturedFrame> {
@@ -145,6 +175,7 @@ pub fn capture(on_progress: Option<&dyn Fn(u32)>) -> Vec<CapturedFrame> {
     let candidates: Vec<_> = collections
         .into_iter()
         .filter(|c| !known.contains(&(c.vid, c.pid)))
+        .filter(|c| !is_lighting(c.vid, c.page()))
         .filter(|c| is_vendor(c.page()) || (!is_input_busy(c.page()) && (c.in_len() >= 8 || c.feat_len() >= 8)))
         .take(16)
         .collect();
@@ -201,7 +232,7 @@ pub fn capture(on_progress: Option<&dyn Fn(u32)>) -> Vec<CapturedFrame> {
 }
 
 fn record(frames: &mut BTreeMap<String, CapturedFrame>, c: &HidColl, kind: &'static str, report_id: u8, bytes: &[u8]) {
-    if bytes.is_empty() || bytes.len() > 64 {
+    if bytes.is_empty() || bytes.len() > MAX_REPORT {
         return;
     }
     let key = frame_key(c, kind, report_id, bytes);
@@ -324,6 +355,12 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lighting_is_not_captured() {
+        assert!(is_lighting(0x048D, 0xFF89) && is_lighting(0x1532, 0x59));
+        assert!(!is_lighting(0x1532, 0xFF00));
+    }
 
     #[test]
     fn suggests_plain_percent_offset() {

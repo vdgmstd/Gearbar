@@ -31,7 +31,14 @@ use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, guess_kind, hex4, interpolate};
 use std::collections::HashMap;
 
-const SW_ID: u8 = 0x0D;
+/// Tells our replies from other programs'. Lighting (`crate::lighting`) has another one.
+pub(crate) const SW_ID: u8 = 0x0D;
+
+/// Battery reads and lighting reach the same receivers from two threads, and every open handle gets
+/// every reply. Feature calls are told apart by their software id, but register replies carry none
+/// and an error does not name its slot, so only one register read runs at a time. Feature calls do
+/// not wait here: a ping of a sleeping device takes up to 2 s.
+static REGISTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// LIGHTSPEED dongles that speak only HID++ 2.0 and relay one paired device on index 1.
 fn is_passthrough_dongle(pid: u16) -> bool {
@@ -44,38 +51,46 @@ fn is_bolt_receiver(pid: u16) -> bool {
     pid == 0xC548
 }
 
-enum Reply {
+pub(crate) enum Reply {
     Ok(Vec<u8>),
     Err(u8),
     None,
 }
 
-struct Hidpp {
+/// A message as it goes out: long (20 bytes) or short (7 bytes). None when the parameters do not
+/// fit: a cut message could mean something else.
+pub(crate) fn message(long: bool, idx: u8, b2: u8, b3: u8, params: &[u8]) -> Option<Vec<u8>> {
+    let mut msg = vec![0u8; if long { 20 } else { 7 }];
+    msg[..4].copy_from_slice(&[if long { 0x11 } else { 0x10 }, idx, b2, b3]);
+    msg[4..].get_mut(..params.len())?.copy_from_slice(params);
+    Some(msg)
+}
+
+pub(crate) struct Hidpp {
     s: Option<HidDev>,
     l: Option<HidDev>,
 }
 
 impl Hidpp {
-    fn open(short_c: Option<&HidColl>, long_c: Option<&HidColl>) -> Option<Self> {
+    pub(crate) fn open(short_c: Option<&HidColl>, long_c: Option<&HidColl>) -> Option<Self> {
         let s = short_c.and_then(HidDev::open);
         let l = long_c.and_then(HidDev::open);
         (s.is_some() || l.is_some()).then_some(Self { s, l })
     }
 
-    fn request(&self, idx: u8, b2: u8, b3: u8, params: &[u8], force_short: bool, timeout_ms: u64) -> Reply {
+    pub(crate) fn request(&self, idx: u8, b2: u8, b3: u8, params: &[u8], force_short: bool, timeout_ms: u64) -> Reply {
         let use_long = self.l.is_some() && !force_short;
         let dev = if use_long { self.l.as_ref() } else { self.s.as_ref() };
         let Some(dev) = dev else { return Reply::None };
-        let mut msg = vec![0u8; if use_long { 20 } else { 7 }];
-        msg[0] = if use_long { 0x11 } else { 0x10 };
-        msg[1] = idx;
-        msg[2] = b2;
-        msg[3] = b3;
-        for (i, v) in params.iter().enumerate() {
-            if 4 + i < msg.len() {
-                msg[4 + i] = *v;
+        let Some(msg) = message(use_long, idx, b2, b3, params) else { return Reply::None };
+        let _turn = (0x80..=0x83).contains(&b2).then(|| {
+            let turn = REGISTERS.lock().unwrap_or_else(|e| e.into_inner());
+            // Replies to the other thread queued up to now.
+            for d in [self.l.as_ref(), self.s.as_ref()].into_iter().flatten() {
+                d.flush();
             }
-        }
+            turn
+        });
         if !dev.write(&msg) {
             return Reply::None;
         }
@@ -160,7 +175,7 @@ fn pairing_kind(k: u8) -> DeviceKind {
 
 /// Reply parameters of a 0xB5 read of sub-register `sub` (0x20 + n - 1) -> (wpid, kind nibble).
 /// None when the slot is empty or the reply is not this sub-register.
-fn parse_pairing(sub: u8, p: &[u8]) -> Option<(u16, u8)> {
+pub(crate) fn parse_pairing(sub: u8, p: &[u8]) -> Option<(u16, u8)> {
     if p.len() < 8 || p[0] != sub {
         return None;
     }
@@ -480,7 +495,7 @@ fn remembered_unit(id: &UnitSlot) -> Option<String> {
 
 /// Identifies the physical device a HID collection belongs to, so two receivers with the same
 /// product id are polled separately (strips "&colNN" and the last "&NNNN" of the instance part).
-fn physical_key(c: &HidColl) -> String {
+pub(crate) fn physical_key(c: &HidColl) -> String {
     let p = c.path.to_lowercase();
     let parts: Vec<&str> = p.splitn(4, '#').collect();
     if parts.len() < 4 {
@@ -668,6 +683,14 @@ mod tests {
         assert_eq!(name, "M\u{e9}X");
         assert_eq!(read_device_name(8, |_| Some(b"MX\0pad".to_vec())), "MX");
         assert_eq!(read_device_name(2, |_| Some(Vec::new())), "");
+    }
+
+    #[test]
+    fn messages_are_padded_but_never_cut() {
+        assert_eq!(message(false, 1, 0x00, 0x1D, &[0, 0, 0x5A]), Some(vec![0x10, 1, 0x00, 0x1D, 0, 0, 0x5A]));
+        assert_eq!(message(false, 1, 0x07, 0x3D, &[0, 1, 0xFF, 0]), None);
+        assert_eq!(message(true, 0xFF, 0x07, 0x3D, &[1; 16]).map(|m| m.len()), Some(20));
+        assert_eq!(message(true, 0xFF, 0x07, 0x3D, &[1; 17]), None);
     }
 
     #[test]

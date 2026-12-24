@@ -11,6 +11,7 @@ pub mod drivers;
 pub mod hid;
 pub mod i18n;
 pub mod icons;
+pub mod lighting;
 pub mod pointer;
 pub mod tray_probe;
 pub mod ui_fonts;

@@ -58,11 +58,13 @@ without vendor apps running in the background.
 | 🔔 **Low-battery alerts** | One Windows notification per discharge at 5, 10, 15, 20 or 25 %. |
 | 🎧 **Audio controls** | Mute headphones and microphone per device, allow or block them in Windows. *Fix Bluetooth sound quality* keeps Bluetooth headphones in stereo instead of hands-free mode. |
 | 🖱️ **Mouse controls** | Pointer speed and *Enhance pointer precision* right under the mouse. |
+| 💡 **Lighting** | Switch, brightness, any colour, breathing, rainbow, scenes such as an aurora or a campfire, and keys that flare up as you type, for keyboards, mice, motherboards, case fans and hubs, one by one or all at once, without vendor software. See [which devices](#lighting). |
 | ✏️ **Make it yours** | Rename devices, pick icons, hide devices from the taskbar, drag to reorder, join two connections of one device. |
 | 🧩 **About 100 native drivers** | HID, Bluetooth LE and XInput readers for Logitech, Razer, SteelSeries, HyperX, Corsair, ASUS ROG, Sony, AirPods, Keychron and many more, plus a generic fallback. |
 | ➕ **Add wireless device** | A guided setup that learns the battery report of a device GearBar does not know yet. |
+| 🔄 **Automatic updates** | New releases are downloaded from GitHub, checked and installed while nothing is in the way. Can be switched to asking first, or off. |
 | 🌍 **22 languages** | Follows the Windows display language; your own translations can be dropped in. |
-| 🪶 **Lightweight** | A single ~2.5 MB executable written in Rust. No runtime, no services, no telemetry. |
+| 🪶 **Lightweight** | A single ~3 MB executable written in Rust. No runtime, no services, no telemetry. |
 
 ## Installation
 
@@ -116,6 +118,19 @@ At the bottom of the flyout:
 - **Settings**: opens the settings window.
 - **📌 Pin** keeps the flyout open while you work.
 
+<img src="docs/screenshots/lighting.png" width="640" alt="Lighting window">
+
+**Lighting** switches all lights off and on. *Set up lighting* opens a window with every light GearBar can control:
+brightness, colour, effects and scenes, shown on a small moving picture of your desk, for one light or for all at once.
+GearBar remembers what you chose and shows it again after a restart, after sleep and when a device comes back; lights you
+never touched are left alone.
+
+*Scenes* and *Wave* are one picture over all your lights: a comet leaves the keyboard, passes the mouse and ends in the
+case. *Sky* follows the time of day, *Charge level* shows the lowest battery of your devices, and with *Key presses* the keys of
+a keyboard with a light under each key flare up as you type. Every scene has a speed, and can be shown in a colour you pick.
+GearBar draws them, so they move only while it runs; when it closes, one of their colours stays. They work on Razer devices and on everything with Windows
+Dynamic Lighting. A maker's program that lights the same device, such as Razer Synapse, can interfere.
+
 *Disconnected devices* keeps the last known level of devices that are switched off.
 
 <br clear="right">
@@ -130,9 +145,21 @@ At the bottom of the flyout:
 | **Appearance** | Light / dark mode · language (*Automatic* follows Windows) |
 | **Notifications** | Low-battery threshold: 5 / 10 / 15 / 20 / 25 % |
 | **Bluetooth** | *Fix Bluetooth sound quality* |
-| **System** | Start with Windows · *Copy device report* · exit |
+| **Backup** | Save a copy · restore from a copy · folder with the automatic copies |
+| **System** | Start with Windows · updates (check by itself, install by itself, check now) · *Copy device report* · exit |
 
 <br clear="right">
+
+### Backup and restore
+
+*Settings → Backup → Save a copy* writes one JSON file with your devices (names, icons, order, lighting, devices added by
+hand, last levels), all settings, the battery history, your own language files and Windows' pointer speed and precision.
+
+*Restore from a copy* checks the file, asks, and puts it in place without a restart, also on another PC. Lights the copy
+does not mention stay as they are, and its battery history is added to the one already there. The copy holds the names of
+your devices and monitors in plain text.
+
+Before a restore and before an update GearBar saves a copy by itself and keeps the last five; *Open folder* shows them.
 
 ### Adding an unknown device
 
@@ -170,8 +197,9 @@ Pull requests with new languages are welcome.
 
 ### Where data is stored
 
-Everything stays in `%LOCALAPPDATA%\GearBar`: settings, battery history, last readings and your language files.
-Uninstalling from *Settings → Apps* removes the program; delete that folder to remove the data too.
+Everything stays on your PC: battery history, last readings, devices added by hand, your language files and the automatic
+copies (`backups`) in `%LOCALAPPDATA%\GearBar`, settings in the registry under `HKEY_CURRENT_USER\Software\GearBar`.
+Uninstalling from *Settings → Apps* removes the program; delete that folder and that key to remove the data too.
 
 ## Device coverage
 
@@ -202,9 +230,42 @@ The table lists the families with dedicated drivers; detailed notes per model ar
 | 🎙️ | **Microphones** | Hollyland LARK A2 |
 | 🔵 | **Any device** | Bluetooth devices with a standard battery service (HFP / GATT) · HID devices with a standard battery usage |
 
+### Lighting
+
+✅ confirmed on hardware · 🧪 written from public protocol descriptions, waiting for a confirmation
+
+| | Brand | Devices |
+|:---:|---|---|
+| ✅ | **Razer** | BlackWidow V4 Pro · Basilisk V3 Pro |
+| 🧪 | **Razer** | about 90 more keyboards, mice, mats and docks with Chroma · older Chroma devices (BlackWidow Chroma, Mamba, Naga Chroma, Firefly...) · Kraken V3 / V3 X / V3 HyperSense · Kraken Kitty V2 Pro |
+| ✅ | **Windows Dynamic Lighting** | Gigabyte B850M EAGLE WIFI7 with its case fans |
+| 🧪 | **Windows Dynamic Lighting** | any other motherboard, keyboard, mouse or strip listed in *Windows Settings → Personalization → Dynamic Lighting* |
+| 🧪 | **ASUS ROG / TUF** | Gladius, Chakram, Keris, Harpe, Strix Impact, Pugio, Spatha X, TUF M3 / M5 mice · Azoth, Falchion, Strix Scope, Strix Flare, TUF K1-K7 keyboards · Balteus mats · Throne stands |
+| 🧪 | **SteelSeries** | Aerox 3 / 5 / 9, Prime, Rival and Sensei mice · QcK Prism Cloth · Apex 3 / 5 / 7 / 9 / Pro keyboards |
+| 🧪 | **Logitech G** | G403, G502, G703, G900, G903, G PRO Wireless mice · G213, G410, G512, G513, G810, G910, G PRO keyboards · G633, G635, G733, G933, G935 headsets · G560 · POWERPLAY |
+| 🧪 | **NZXT** | HUE 2 · Smart Device V1 / V2 · RGB & Fan Controller · Kraken X2 / X3 / Z3 · N7 boards |
+| 🧪 | **Lian Li** | Uni Hub SL / AL / SL-Infinity / SL V2 · Strimer L-Connect |
+| 🧪 | **Cooler Master** | ARGB Controller · ARGB Gen 2 A1 / A1 Mini |
+| 🧪 | **HyperX** | Pulsefire Dart |
+
+GearBar sets lighting in the device's temporary memory where the device has one and never updates firmware. Exact
+models are in [DEVICE-COVERAGE.md](DEVICE-COVERAGE.md#lighting).
+
+Not supported: Corsair, MSI and ASRock lighting, ASUS Aura motherboards, RAM and graphics cards. Their protocols need
+constant streaming, write to permanent memory, need a kernel driver or are not confirmed to be safe.
+
 > [!TIP]
 > Some models are implemented from public protocol documentation and still wait for a confirmation on real
 > hardware. If your device works (or not), please open an issue with *Copy device report*: it helps a lot.
+
+### Updates
+
+GearBar looks for a new [release](https://github.com/vdgmstd/Gearbar/releases) shortly after it starts and then every
+six hours. It downloads the file over HTTPS, compares it with the release's `SHA256.txt` and installs it once no
+GearBar window is open and no game, film or presentation fills the screen; settings are kept. The portable
+`GearBar.exe` replaces itself in its folder. Both steps can be switched off in *Settings → System*.
+
+Versions up to 1.4.7 do not update themselves: install the next one by hand once.
 
 ## Troubleshooting
 
@@ -214,13 +275,17 @@ The table lists the families with dedicated drivers; detailed notes per model ar
 | The level is shown as `–` | Some devices only report while they are awake: move the mouse or press a key. A few receivers answer only after a few seconds. |
 | The widget disappeared | The taskbar may be full: GearBar shows its icons in the notification area until there is room. Move the widget to the other side of the tray in *Settings → Taskbar*. |
 | Bluetooth headphones sound bad | Turn on *Settings → Bluetooth → Fix Bluetooth sound quality*. |
+| A light changes back by itself | A vendor app (Synapse, Armoury Crate, G HUB...) paints over it. Turn off its lighting or close it. |
 | Vendor apps | GearBar runs next to G HUB, Synapse, SteelSeries GG and others, and reads G HUB and GG directly when they are running. Next to Synapse some Razer headsets answer only after a few seconds. |
 
 ## Privacy
 
-GearBar works offline. It does not collect telemetry, does not need an account and sends nothing anywhere.
-The only network connections are to local vendor services on `127.0.0.1` (Logitech G HUB, SteelSeries GG),
-when they are installed.
+GearBar does not collect telemetry and does not need an account. It connects to GitHub to look for updates and to
+download them (switch it off in *Settings → System*), and to local vendor services on `127.0.0.1` (Logitech G HUB,
+SteelSeries GG) when they are installed. Nothing about you or your devices is sent.
+
+GearBar listens to the keyboard only while a light shows the scene *Key presses*. It uses which key it was to light that key
+and keeps the time of its last press in memory; what you type is not stored, logged or sent.
 
 ---
 

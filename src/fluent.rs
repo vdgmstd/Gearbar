@@ -1,32 +1,35 @@
-//! Windows 11 style for the popups: DWM acrylic backdrop, rounded corners and the drawing helpers
-//! (rounded hover fills, toggle switches) the flyout and its cascades share.
+//! Windows 11 style for the popups: the material of the system's own flyouts, rounded corners and
+//! the drawing helpers (rounded hover fills, toggle switches) the flyout and its cascades share.
 //!
-//! The acrylic shows through pixels the window leaves translucent. Popups paint into a 32-bit
-//! DIB with GDI, which leaves the alpha channel at zero, so [`present`] rewrites it before the
-//! blit: pixels holding a surface colour of the palette become a mostly opaque layer of that
-//! colour and everything else (text, icons) fully opaque. Anti-aliased edges keep a fringe of the
-//! surface colour, which is within a few percent of the layered result and so invisible.
+//! The material (`acrylic`) shows through pixels the window leaves translucent. Popups paint into
+//! a 32-bit DIB with GDI, which leaves the alpha channel at zero, so [`present`] works it out
+//! before the blit: every colour becomes the most translucent layer that gives this colour over the
+//! material's usual one (`Palette::base`). A panel's fill turns into the thin white layer Windows
+//! itself puts there, text and icons stay practically opaque, and so do anti-aliased edges in
+//! between.
 //!
-//! The blur comes from the window composition accent ACCENT_ENABLE_ACRYLICBLURBEHIND (the
-//! acrylic blur Windows 10 and 11 give their own flyouts; undocumented, but long stable and used by
-//! many shell tools). The documented DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2) is the fallback:
-//! on these caption-less popups it composes the window over the desktop without blurring it.
-//! Where neither is available the window keeps the solid Windows 11 colours.
+//! On Windows 10, which lacks the material, the window composition accent
+//! ACCENT_ENABLE_ACRYLICBLURBEHIND (undocumented, but long stable and used by many shell tools)
+//! takes its place, with a tint strong enough to come close. With Windows' transparency effects
+//! off, windows are drawn in the solid colours Windows uses then.
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, HDC, SRCCOPY, SelectObject,
+    AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, HDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, SendMessageW, WM_NCACTIVATE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WM_NCACTIVATE, WS_EX_LAYERED,
+};
 use windows::core::BOOL;
+
+use crate::acrylic;
 
 #[repr(C)]
 struct AccentPolicy {
@@ -55,9 +58,9 @@ fn set_accent(window: HWND, state: u32) -> bool {
         let Ok(user32) = GetModuleHandleW(windows::core::w!("user32.dll")) else { return false };
         let Some(proc) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute")) else { return false };
         let set: SetWindowCompositionAttribute = std::mem::transmute(proc);
-        // The tint lives in our own translucent surfaces (see `present`); keep the accent's own
-        // gradient nearly clear (a zero alpha makes some builds skip the blur).
-        let mut policy = AccentPolicy { state, flags: 0, gradient: 0x0100_0000, animation: 0 };
+        // The tint decides nearly all of the brightness, as the material of Windows 11 does.
+        let gradient = 0xF000_0000 | crate::theme::get().base;
+        let mut policy = AccentPolicy { state, flags: 0, gradient, animation: 0 };
         let mut data = CompositionData {
             attribute: WCA_ACCENT_POLICY,
             data: (&mut policy as *mut AccentPolicy).cast(),
@@ -68,207 +71,151 @@ fn set_accent(window: HWND, state: u32) -> bool {
 }
 
 thread_local! {
-    /// Popups using the accent blur (as opposed to the DWM system backdrop).
-    static ACCENT: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
-
-    /// Popups whose backdrop DWM accepted; only these get the alpha rewrite in [`present`].
+    /// Popups with the material behind them; only these get translucent pixels in [`present`].
     static BACKDROP: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    /// Those of them that use the accent instead.
+    static ACCENT: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+}
+
+fn has_backdrop(window: HWND) -> bool {
+    BACKDROP.with(|set| set.borrow().contains(&(window.0 as isize)))
 }
 
 fn set_attribute<T>(window: HWND, attribute: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE, value: &T) -> bool {
     unsafe { DwmSetWindowAttribute(window, attribute, (value as *const T).cast(), size_of::<T>() as u32).is_ok() }
 }
 
-/// Apply the Windows 11 chrome on a popup: rounded corners, the theme's frame and acrylic blur.
-pub fn prepare_popup(window: HWND) {
-    let key = window.0 as isize;
-    // A handle value can be reused by a later window: decide afresh every time.
-    BACKDROP.with(|set| set.borrow_mut().remove(&key));
-    if ACCENT.with(|set| set.borrow_mut().remove(&key)) {
-        set_accent(window, ACCENT_DISABLED);
-    }
-    let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-    set_attribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner);
-    // The acrylic tint and the DWM border follow the window's immersive theme.
-    let dark = BOOL::from(!crate::theme::is_light());
-    set_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
-    if set_accent(window, ACCENT_ENABLE_ACRYLICBLURBEHIND) {
-        set_attribute(window, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE);
-        BACKDROP.with(|set| set.borrow_mut().insert(key));
-        ACCENT.with(|set| set.borrow_mut().insert(key));
-        return;
-    }
-    let backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
-    if set_attribute(window, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop) {
-        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        unsafe {
-            let _ = DwmExtendFrameIntoClientArea(window, &margins);
-        }
-        BACKDROP.with(|set| set.borrow_mut().insert(key));
-        // DWM draws an inactive window's backdrop as a flat colour. Cascades never take focus
-        // (WS_EX_NOACTIVATE), so tell them they are active; this changes no focus. The window
-        // procedures keep answering WM_NCACTIVATE that way (see `nc_activate`).
-        unsafe {
-            let _ = SendMessageW(window, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
-        }
+/// Whether the window's own alpha channel counts, so that what is behind shows through. Asked for
+/// with a blur behind an empty region: since Windows 8 nothing is blurred, only the alpha is left.
+fn set_glass(window: HWND, on: bool) {
+    unsafe {
+        let nowhere = CreateRectRgn(0, 0, -1, -1);
+        let blur = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: BOOL::from(on),
+            hRgnBlur: nowhere,
+            fTransitionOnMaximized: BOOL(0),
+        };
+        let _ = DwmEnableBlurBehindWindow(window, &blur);
+        let _ = DeleteObject(nowhere.into());
     }
 }
 
-/// WM_NCACTIVATE for the popups: with the backdrop on, always report the active state so the
-/// acrylic does not fall back to a flat colour when focus is elsewhere.
+/// Apply the Windows 11 chrome on a popup: rounded corners, the theme's frame and the material.
+pub fn prepare_popup(window: HWND) {
+    let key = window.0 as isize;
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    set_attribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner);
+    // The DWM border follows the window's immersive theme.
+    let dark = BOOL::from(!crate::theme::is_light());
+    set_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
+    // A handle value can be reused by a later window: decide afresh every time.
+    BACKDROP.with(|set| set.borrow_mut().remove(&key));
+    let had_accent = ACCENT.with(|set| set.borrow_mut().remove(&key));
+    if !acrylic::wanted() {
+        acrylic::detach(window);
+        if had_accent {
+            set_accent(window, ACCENT_DISABLED);
+        }
+        set_glass(window, false);
+        return;
+    }
+    if acrylic::attach(window) {
+        set_glass(window, true);
+    } else if set_accent(window, ACCENT_ENABLE_ACRYLICBLURBEHIND) {
+        ACCENT.with(|set| set.borrow_mut().insert(key));
+    } else {
+        return;
+    }
+    BACKDROP.with(|set| set.borrow_mut().insert(key));
+}
+
+/// WM_NCACTIVATE for the popups: with the material on, always report the active state so the
+/// frame does not fall back to an inactive one when focus is elsewhere.
 pub fn nc_activate(window: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let backdrop = BACKDROP.with(|set| set.borrow().contains(&(window.0 as isize)));
-    let state = if backdrop { WPARAM(1) } else { wparam };
+    let state = if has_backdrop(window) { WPARAM(1) } else { wparam };
     unsafe { DefWindowProcW(window, WM_NCACTIVATE, state, lparam) }
 }
 
-/// Keep `opaque` (client coordinates) out of the backdrop while a child control lives there: a
-/// system EDIT paints with GDI, whose zero alpha would let the acrylic show through its text.
-/// `None` extends the backdrop over the whole client area again.
-pub fn keep_opaque(window: HWND, opaque: Option<RECT>) {
-    if !BACKDROP.with(|set| set.borrow().contains(&(window.0 as isize))) {
-        return;
-    }
-    if ACCENT.with(|set| set.borrow().contains(&(window.0 as isize))) {
-        // The accent blur covers the whole window: switch it off while the EDIT is up.
-        set_accent(window, if opaque.is_some() { ACCENT_DISABLED } else { ACCENT_ENABLE_ACRYLICBLURBEHIND });
-        return;
-    }
-    let mut client = RECT::default();
+/// Gives a system EDIT inside a popup a picture of its own, opaque: it paints with GDI, whose zero
+/// alpha would let the material show through its box and text.
+pub fn make_child_solid(child: HWND) {
     unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut client);
-    }
-    let margins = match opaque {
-        Some(rect) => MARGINS {
-            cxLeftWidth: rect.left.max(0),
-            cxRightWidth: (client.right - rect.right).max(0),
-            cyTopHeight: rect.top.max(0),
-            cyBottomHeight: (client.bottom - rect.bottom).max(0),
-        },
-        None => MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 },
-    };
-    unsafe {
-        let _ = DwmExtendFrameIntoClientArea(window, &margins);
+        let ex = GetWindowLongPtrW(child, GWL_EXSTYLE);
+        SetWindowLongPtrW(child, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        let _ = SetLayeredWindowAttributes(child, COLORREF(0), 255, LWA_ALPHA);
     }
 }
 
-/// WCAG contrast every surface must keep with the secondary text, whatever is behind the window.
-const MIN_CONTRAST: f32 = 4.5;
-
-/// How much more of the acrylic shows through than the strict readability bound: about 10 % of
-/// full opacity. Secondary text then stays above `LARGE_CONTRAST` even over the worst backdrop,
-/// and over an ordinary (blurred, mid-tone) desktop well above `MIN_CONTRAST`.
-const TRANSLUCENCY: u32 = 26;
-
-/// WCAG contrast secondary text keeps over the worst backdrop with the extra `TRANSLUCENCY`.
-#[cfg(test)]
-const LARGE_CONTRAST: f32 = 3.0;
-
-/// How much of each surface colour covers the acrylic: the least that keeps secondary text at
-/// `MIN_CONTRAST` (WCAG AA) on every surface even over the worst backdrop (white behind a dark
-/// panel, black behind a light one), made `TRANSLUCENCY` lighter. Over an ordinary desktop the
-/// blur shows through; over a white page a dark panel stays dark, like the Windows flyouts.
-fn surface_alpha() -> u32 {
-    thread_local! {
-        static CACHE: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) };
-    }
-    let palette = crate::theme::get();
-    if let Some((light, alpha)) = CACHE.with(|cache| cache.get())
-        && light == palette.light
-    {
-        return alpha;
-    }
-    let alpha = translucent_alpha(&palette);
-    CACHE.with(|cache| cache.set(Some((palette.light, alpha))));
-    alpha
-}
-
-fn translucent_alpha(palette: &crate::theme::Palette) -> u32 {
-    readable_alpha(palette).saturating_sub(TRANSLUCENCY).max(0x80)
-}
-
-fn readable_alpha(palette: &crate::theme::Palette) -> u32 {
-    let behind = if palette.light { 0x0000_0000 } else { 0x00FF_FFFF };
-    let surfaces = [palette.bg, palette.layer, palette.hover, palette.selected, palette.card, palette.card_hover];
-    let text = luminance(palette.text_secondary);
-    (0x80..=0xFF)
-        .find(|&alpha| surfaces.iter().all(|&surface| contrast(text, luminance(over(surface, behind, alpha))) >= MIN_CONTRAST))
-        .unwrap_or(0xFF)
-}
-
-/// `top` (0x00BBGGRR) at `alpha` over `bottom`, blended per channel as the compositor does.
-fn over(top: u32, bottom: u32, alpha: u32) -> u32 {
-    let channel = |c: u32, shift: u32| (c >> shift) & 0xff;
-    (0..3)
-        .map(|i| i * 8)
-        .fold(0, |out, shift| out | (((channel(top, shift) * alpha + channel(bottom, shift) * (255 - alpha)) / 255) << shift))
-}
-
-/// WCAG relative luminance of a 0x00BBGGRR colour.
-fn luminance(color: u32) -> f32 {
-    let linear = |shift: u32| {
-        let c = ((color >> shift) & 0xff) as f32 / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * linear(0) + 0.7152 * linear(8) + 0.0722 * linear(16)
-}
-
-fn contrast(a: f32, b: f32) -> f32 {
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
-/// Premultiplied pixel for `rgb`: surface colours get the surface alpha, colours far from every
-/// surface (text, icons, strokes) are opaque, and anti-aliased blends in between ramp smoothly, so
-/// edges never turn into a dotted mix of see-through and solid pixels.
-fn layered(rgb: u32, surfaces: &[u32], base: u32) -> u32 {
-    let channel = |c: u32, shift: u32| ((c >> shift) & 0xff) as i32;
-    let distance = surfaces
+/// The premultiplied pixel (0xAARRGGBB) that gives `rgb` over `base` with the least alpha.
+fn unblend(rgb: u32, base: u32) -> u32 {
+    let channels = [16, 8, 0].map(|shift| ((rgb >> shift & 0xff) as i32, (base >> shift & 0xff) as i32));
+    // How far each channel is moved from the base, of how far it could be: rounded up, or the
+    // layer could not reach the colour.
+    let alpha = channels
         .iter()
-        .map(|surface| (0..3).map(|i| (channel(rgb, i * 8) - channel(*surface, i * 8)).abs()).max().unwrap_or(0))
-        .min()
-        .unwrap_or(255) as u32;
-    const RAMP: u32 = 28;
-    let alpha = base + (255 - base) * distance.min(RAMP) / RAMP;
-    let scale = |shift: u32| (((rgb >> shift) & 0xff) * alpha / 255) << shift;
-    (alpha << 24) | scale(16) | scale(8) | scale(0)
+        .map(|&(c, b)| {
+            let (way, room) = if c > b { (c - b, 255 - b) } else { (b - c, b) };
+            if way == 0 { 0 } else { (way * 255 + room - 1) / room }
+        })
+        .max()
+        .unwrap_or(255);
+    // Never quite clear: a layered window lets clicks through where it is.
+    let alpha = alpha.clamp(1, 255);
+    channels.iter().fold(alpha as u32, |out, &(c, b)| {
+        let part = c - (b * (255 - alpha) + 127) / 255;
+        out << 8 | part.clamp(0, alpha) as u32
+    })
 }
 
 /// Blit a finished 32-bit top-down DIB (`bits`, `width`×`height`, selected into `memory`) to the
-/// window. With an active backdrop every surface colour of the palette (background, command bar,
-/// hover and selection fills) becomes the same translucent layer over the acrylic, so no fill
-/// looks like an opaque patch; text and icons stay opaque.
+/// window, translucent over the material where the window has one.
 pub fn present(window: HWND, hdc: HDC, memory: HDC, bits: *mut core::ffi::c_void, width: i32, height: i32) {
+    present_around(window, hdc, memory, bits, width, height, None);
+}
+
+/// [`present`], with the area `solid` left opaque: around a system EDIT, which is opaque too, so
+/// both show the same colour.
+pub fn present_around(window: HWND, hdc: HDC, memory: HDC, bits: *mut core::ffi::c_void, width: i32, height: i32, solid: Option<RECT>) {
+    let area = solid.filter(|_| !bits.is_null()).unwrap_or_default();
+    let (left, right) = (area.left.clamp(0, width), area.right.clamp(0, width));
+    let rows = area.top.clamp(0, height)..area.bottom.clamp(0, height);
+    let row = |y: i32| unsafe {
+        std::slice::from_raw_parts_mut(bits.cast::<u32>().add((y * width + left) as usize), (right - left).max(0) as usize)
+    };
+    let kept: Vec<Vec<u32>> = rows.clone().map(|y| row(y).to_vec()).collect();
     prepare_alpha(window, bits, width, height);
+    for (y, pixels) in rows.zip(kept) {
+        for (to, from) in row(y).iter_mut().zip(pixels) {
+            *to = from | 0xff00_0000;
+        }
+    }
     unsafe {
         let _ = BitBlt(hdc, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY);
     }
 }
 
-/// Gives the finished frame its alpha (see `present`): premultiplied, translucent surfaces over a
-/// backdrop, opaque without one.
+/// Gives the finished frame its alpha (see `present`): premultiplied layers over the material,
+/// opaque without one.
 pub fn prepare_alpha(window: HWND, bits: *mut core::ffi::c_void, width: i32, height: i32) {
-    let backdrop = BACKDROP.with(|set| set.borrow().contains(&(window.0 as isize)));
-    if !backdrop && !bits.is_null() && width > 0 && height > 0 {
-        let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize) };
+    if bits.is_null() || width <= 0 || height <= 0 {
+        return;
+    }
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize) };
+    if !has_backdrop(window) {
         for pixel in pixels.iter_mut() {
             *pixel |= 0xff00_0000;
         }
+        return;
     }
-    if backdrop && !bits.is_null() && width > 0 && height > 0 {
-        let palette = crate::theme::get();
-        // DIB pixels are 0xAARRGGBB; COLORREF is 0x00BBGGRR.
-        let to_dib = |c: u32| ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff);
-        let surfaces = [palette.bg, palette.layer, palette.hover, palette.selected, palette.card, palette.card_hover].map(to_dib);
-        let base = surface_alpha();
-        let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize) };
-        let mut last = (u32::MAX, 0u32);
-        for pixel in pixels.iter_mut() {
-            let rgb = *pixel & 0x00ff_ffff;
-            if last.0 != rgb {
-                last = (rgb, layered(rgb, &surfaces, base));
-            }
-            *pixel = last.1;
+    let base = crate::theme::get().base;
+    let mut last = (u32::MAX, 0u32);
+    for pixel in pixels.iter_mut() {
+        let rgb = *pixel & 0x00ff_ffff;
+        if last.0 != rgb {
+            last = (rgb, unblend(rgb, base));
         }
+        *pixel = last.1;
     }
 }
 
@@ -385,6 +332,22 @@ pub fn rgb(color: [u8; 3]) -> u32 {
     u32::from(color[0]) | (u32::from(color[1]) << 8) | (u32::from(color[2]) << 16)
 }
 
+/// A colour made for a window's background, moved by as much as `surface` differs from it (a
+/// button on a hovered row: a step lighter, like the row).
+pub fn on_surface(color: u32, surface: u32) -> u32 {
+    let base = crate::theme::get().bg;
+    let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as i32;
+    let mix = |shift: u32| ((ch(color, shift) + ch(surface, shift) - ch(base, shift)).clamp(0, 255) as u32) << shift;
+    mix(0) | mix(8) | mix(16)
+}
+
+/// `a` moved `t` of the way to `b` (0x00BBGGRR colours).
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as f32;
+    let mix = |shift: u32| ((ch(a, shift) + (ch(b, shift) - ch(a, shift)) * t).round() as u32) << shift;
+    mix(0) | mix(8) | mix(16)
+}
+
 /// WinUI ToggleSwitch (40×20 at 100 %): accent pill with a knob on the right when on, outlined
 /// pill with a smaller knob on the left when off. `scale` maps logical pixels to device pixels.
 pub fn draw_toggle(hdc: HDC, right: i32, center_y: i32, on: bool, hovered: bool, scale: impl Fn(i32) -> i32) {
@@ -416,25 +379,57 @@ pub fn draw_toggle(hdc: HDC, right: i32, center_y: i32, on: bool, hovered: bool,
 mod tests {
     use super::*;
 
-    /// Secondary text stays readable on every surface over the worst backdrop, and the panels
-    /// keep some transparency.
+    /// WCAG relative luminance of a grey level.
+    fn luminance(level: u32) -> f32 {
+        let c = level as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn contrast(a: u32, b: u32) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    fn over(pixel: u32, behind: u32) -> u32 {
+        (pixel & 0xff) + (behind * (255 - (pixel >> 24)) + 127) / 255
+    }
+
+    /// Every colour comes out right over the material's usual brightness, and the panel's fill is
+    /// the thin layer quick settings have.
     #[test]
-    fn surfaces_stay_readable_over_any_backdrop() {
+    fn colours_survive_the_translucency() {
         for light in [false, true] {
             crate::theme::set_light(light);
             let palette = crate::theme::get();
-            let alpha = readable_alpha(&palette);
-            assert!(alpha < 0xF8, "still translucent (light: {light}, alpha {alpha:#x})");
-            let behind = if light { 0 } else { 0x00FF_FFFF };
-            let worst = luminance(over(palette.bg, behind, alpha));
-            assert!(contrast(luminance(palette.text_secondary), worst) >= MIN_CONTRAST);
-            let alpha = translucent_alpha(&palette);
-            assert!(alpha <= 0xD0, "about 10 % lighter than the strict bound (light: {light}, alpha {alpha:#x})");
-            for surface in [palette.bg, palette.layer, palette.hover, palette.selected, palette.card, palette.card_hover] {
-                let worst = luminance(over(surface, behind, alpha));
-                assert!(contrast(luminance(palette.text_secondary), worst) >= LARGE_CONTRAST);
+            for c in 0..=255 {
+                let pixel = unblend(c * 0x01_0101, palette.base);
+                assert!(over(pixel, palette.base & 0xff).abs_diff(c) <= 1, "light {light}: {c:#x} -> {pixel:#010x}");
+                assert!(pixel & 0xff <= pixel >> 24, "premultiplied");
             }
-            println!("light {light}: surface alpha {alpha:#x}");
+            assert_eq!(unblend(palette.layer, palette.base) >> 24, 1, "the command bar is the bare material");
+            let fill = unblend(palette.bg, palette.base) >> 24;
+            assert!(if light { (0x38..=0x48).contains(&fill) } else { (0x08..=0x0A).contains(&fill) }, "{fill:#x}");
+            // Text covers what is behind it.
+            assert!(unblend(palette.text, palette.base) >> 24 >= 0xE0);
+        }
+        crate::theme::set_light(false);
+        // One strong channel is enough to be opaque.
+        assert_eq!(unblend(0x0000_00FF, 0x0020_2020), 0xFF00_00FF);
+    }
+
+    /// Secondary text stays readable on every surface over the darkest and brightest the material
+    /// gets (measured: 32 to 43 in the dark theme, 217 to 242 in the light one).
+    #[test]
+    fn surfaces_stay_readable_over_any_backdrop() {
+        for (light, extremes) in [(false, [32, 43]), (true, [217, 242])] {
+            crate::theme::set_light(light);
+            let palette = crate::theme::get();
+            for surface in [palette.bg, palette.layer, palette.hover, palette.selected, palette.card, palette.card_hover] {
+                for behind in extremes {
+                    let shown = over(unblend(surface, palette.base), behind);
+                    assert!(contrast(palette.text_secondary & 0xff, shown) >= 4.5, "light {light}: {surface:#x} over {behind}");
+                }
+            }
         }
         crate::theme::set_light(false);
     }
