@@ -3,7 +3,6 @@
 //!
 //! In it: the settings (`preferences`), the devices set up by hand, the last readings, the list of
 //! ignored devices, the battery history, the user's language files and Windows' pointer settings.
-//! Left out is what only matters for a moment (`update_tried`).
 //!
 //! A restore checks the whole file first and refuses it for any value of the wrong kind. Unknown
 //! values are ignored. Something missing from the file stays as it is now. The battery history is a
@@ -38,8 +37,8 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const AUTOMATIC: &str = "backups";
 /// The names of automatic copies, `d` for a digit: only such files are ever removed.
 const AUTOMATIC_NAME: &str = "GearBar-automatic-dddd-dd-dd-dddddd-ddd.json";
-/// How many automatic copies stay.
-const KEPT: usize = 5;
+/// How many automatic copies stay: the newest only, so updates do not pile them up.
+const KEPT: usize = 1;
 const LANGUAGES: &str = "Languages";
 
 /// Why a backup was not written or not taken.
@@ -136,10 +135,7 @@ fn readable(path: &Path) -> std::io::Result<&Path> {
 
 /// The backup of the current state as a file's contents.
 fn content(folder: &Path, settings: &Settings) -> Result<Vec<u8>, Problem> {
-    let mut preferences = settings.preferences.clone();
-    if let Some(preferences) = preferences.as_object_mut() {
-        preferences.remove("update_tried");
-    }
+    let preferences = settings.preferences.clone();
     let (devices, online) = remembered::load_file(readable(&folder.join(remembered::FILE))?);
     let profiles = setup::load_file(readable(&folder.join(setup::FILE))?);
     let mut history = Map::new();
@@ -553,7 +549,6 @@ mod tests {
         let mut preferences = Preferences::load(true);
         preferences.set_custom_name("mouse:1", "Desk mouse");
         preferences.low_battery = 25;
-        preferences.update_tried = "1.5.0".into();
         let look = gearbar::lighting::Look::UNTOUCHED;
         preferences.lights.insert("light:1".into(), look);
         Settings { preferences: preferences.to_json(), ignored: "1234:5678".into(), pointer: PointerState { speed: 7, precision: false } }
@@ -575,7 +570,7 @@ mod tests {
         assert_eq!((backup.ignored.as_deref(), backup.pointer), (Some("1234:5678"), Some(PointerState { speed: 7, precision: false })));
         let preferences = Preferences::load(true).restored(&backup.preferences).unwrap();
         assert_eq!((preferences.names["mouse:1"].as_str(), preferences.low_battery), ("Desk mouse", 25));
-        assert_eq!((preferences.lights.len(), preferences.update_tried.as_str()), (1, ""));
+        assert_eq!(preferences.lights.len(), 1);
 
         let to = Folder::new("to");
         backup.write_files(&to.0).unwrap();
@@ -790,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn five_automatic_copies_stay() {
+    fn only_the_newest_automatic_copy_stays() {
         let folder = Folder::filled("rotate");
         let name = |day: u32| format!("backups/GearBar-automatic-2020-01-{day:02}-120000-000.json");
         for day in 1..=7 {
@@ -809,11 +804,12 @@ mod tests {
         let copy = save_automatic(&folder.0, &settings()).unwrap();
         assert!(is_automatic(&copy) && read_file(&copy).is_ok());
         remove_old(&folder.0, &copy);
-        let left = (1..=7).filter(|day| folder.0.join(name(*day)).exists()).collect::<Vec<_>>();
-        assert_eq!(left, [4, 5, 6, 7]);
+        assert!((1..=7).all(|day| !folder.0.join(name(day)).exists()));
+        // Only GearBar's own copies go: files of the user's stay.
         assert!(copy.exists() && others.iter().all(|other| folder.0.join(other).exists()));
         // The newest one stays even when the clock was set back.
-        remove_old(&folder.0, &folder.0.join(name(4)));
-        assert!(folder.0.join(name(4)).exists() && copy.exists());
+        folder.put(&name(3), "{}");
+        remove_old(&folder.0, &folder.0.join(name(3)));
+        assert!(folder.0.join(name(3)).exists() && !copy.exists());
     }
 }

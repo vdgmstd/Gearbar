@@ -1,11 +1,14 @@
 //! Updates from the releases of the repository below: the newest release's file for this copy (the
 //! installer, or the bare program where GearBar runs without one), checked against the SHA-256 list
 //! of the same release. Nothing but the request itself is sent.
+//!
+//! The newest release is where GitHub's "latest release" page leads (`…/releases/tag/<tag>`), not
+//! GitHub's API: the API answers 60 calls an hour per address, shared by everyone behind it (a
+//! provider's or an office's address), and a check that found it used up waited for hours.
 use std::ffi::c_void;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::core::{HSTRING, PCWSTR};
@@ -19,11 +22,29 @@ const MANIFEST: &str = "SHA256.txt";
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
 pub struct Release {
+    /// The release's tag, e.g. "v1.7.6".
     pub version: String,
     /// `INSTALLER` or `PROGRAM`.
     file: &'static str,
     download: String,
-    manifest: String,
+    /// The file's SHA-256 from the release's list.
+    checksum: String,
+}
+
+impl Release {
+    /// The version for people: "1.7.6".
+    pub fn number(&self) -> &str {
+        self.version.trim_start_matches(['v', 'V'])
+    }
+}
+
+/// Where an update stands, for its progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Bytes so far and in all (when the server tells).
+    Download(u64, Option<u64>),
+    Verify,
+    Install,
 }
 
 /// What this copy is updated with: the installer where it was used (its uninstaller lies next to
@@ -44,30 +65,38 @@ pub fn version(value: &str) -> Option<[u32; 3]> {
     Some(result)
 }
 
-fn parse_release(release: &Value, current: &str, file: &'static str) -> Option<Release> {
-    if release["draft"].as_bool() != Some(false) || release["prerelease"].as_bool() != Some(false) {
-        return None;
-    }
-    let tag = release["tag_name"].as_str()?;
-    if version(tag)? <= version(current)? {
-        return None;
-    }
-    let assets = release["assets"].as_array()?;
-    let url = |name| {
-        let expected = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
-        assets
-            .iter()
-            .any(|asset| asset["name"].as_str() == Some(name) && asset["browser_download_url"].as_str() == Some(&expected))
-            .then_some(expected)
-    };
-    Some(Release { version: tag.to_owned(), file, download: url(file)?, manifest: url(MANIFEST)? })
+/// The tag the "latest release" page led to, from the address it ended at. GitHub shows drafts and
+/// pre-releases nowhere there.
+fn tag_of(landed: &str) -> Option<&str> {
+    let prefix = format!("https://github.com/{REPO}/releases/tag/");
+    let start = landed.get(..prefix.len()).filter(|head| head.eq_ignore_ascii_case(&prefix))?;
+    let tag = &landed[start.len()..];
+    (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')).then_some(tag)
 }
 
+/// The release `tag` when it is newer than `current` (pre-release tags such as "v1.8.0-beta" are not).
+fn newer(tag: &str, current: &str) -> bool {
+    matches!((version(tag), version(current)), (Some(new), Some(now)) if new > now)
+}
+
+fn asset(tag: &str, name: &str) -> String {
+    format!("https://github.com/{REPO}/releases/download/{tag}/{name}")
+}
+
+/// The newest release, when it is newer than this copy and its list holds a checksum for this
+/// copy's file (a release whose files are still being uploaded is not offered yet).
 pub fn check() -> Result<Option<Release>, String> {
-    let answer = http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
-    let release = serde_json::from_slice(&answer).map_err(|error| error.to_string())?;
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    Ok(parse_release(&release, env!("CARGO_PKG_VERSION"), file_for(&exe)))
+    let file = file_for(&exe);
+    let (landed, _) = fetch("HEAD", PAGE, None)?;
+    let tag = tag_of(&landed).ok_or("no release found")?;
+    if !newer(tag, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    let (_, manifest) = fetch("GET", &asset(tag, MANIFEST), None)?;
+    let checksum = checksum(std::str::from_utf8(&manifest).map_err(|error| error.to_string())?, file)
+        .ok_or("The release has no single SHA-256 checksum for the download.")?;
+    Ok(Some(Release { version: tag.to_owned(), file, download: asset(tag, file), checksum }))
 }
 
 fn is_sha256(token: &str) -> bool {
@@ -104,22 +133,22 @@ fn hash(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// Downloads the release's file and checks it against the release's list.
-fn download(release: &Release) -> Result<(Vec<u8>, String), String> {
-    let manifest = http_get(&release.manifest)?;
-    let expected = checksum(std::str::from_utf8(&manifest).map_err(|error| error.to_string())?, release.file)
-        .ok_or("The release has no single SHA-256 checksum for the download.")?;
-    let bytes = http_get(&release.download)?;
-    if hash(&bytes)? != expected {
+fn download(release: &Release, step: &dyn Fn(Step)) -> Result<(Vec<u8>, String), String> {
+    let (_, bytes) = fetch("GET", &release.download, Some(&|done, total| step(Step::Download(done, total))))?;
+    step(Step::Verify);
+    if hash(&bytes)? != release.checksum {
         return Err("The checksum of the download does not match.".into());
     }
-    Ok((bytes, expected))
+    Ok((bytes, release.checksum.clone()))
 }
 
 /// Installs the release. True: this process has to end now, its successor waits for that; the
-/// installer ends it by itself. `before` runs once the download is there and good.
-pub fn install(release: &Release, before: impl FnOnce()) -> Result<bool, String> {
-    let (bytes, expected) = download(release)?;
+/// installer ends it by itself. `before` runs once the download is there and good; `step` hears
+/// how far it got.
+pub fn install(release: &Release, before: impl FnOnce(), step: &dyn Fn(Step)) -> Result<bool, String> {
+    let (bytes, expected) = download(release, step)?;
     before();
+    step(Step::Install);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     if release.file == PROGRAM {
         replace(&exe, &bytes, &expected)?;
@@ -226,15 +255,17 @@ impl Drop for Handle {
     }
 }
 
-/// Hosts a download may be redirected to (GitHub's API, pages and release file servers).
+/// Hosts a download may be redirected to (GitHub's pages and release file servers).
 pub fn trusted_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    h == "github.com" || h == "api.github.com" || h.ends_with(".githubusercontent.com") || h == "githubusercontent.com"
+    h == "github.com" || h.ends_with(".githubusercontent.com") || h == "githubusercontent.com"
 }
 
-/// HTTPS GET. Redirects are followed by WinHTTP but never to plain HTTP, and the final address
-/// must be on one of GitHub's hosts. Errors on non-200 answers and on bodies over MAX_BODY.
-pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
+/// An HTTPS request (`GET`, or `HEAD` for where it leads only): the address it ended at and the
+/// body. Redirects are followed by WinHTTP but never to plain HTTP, and the final address must be on
+/// one of GitHub's hosts. Errors on non-200 answers and on bodies over MAX_BODY. `progress` hears
+/// the bytes read so far and the length the server announced.
+fn fetch(method: &str, url: &str, progress: Option<&dyn Fn(u64, Option<u64>)>) -> Result<(String, Vec<u8>), String> {
     let rest = url.strip_prefix("https://").ok_or("only https URLs are used")?;
     let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
     if !trusted_host(host) {
@@ -261,7 +292,7 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
         }
         let request = Handle(WinHttpOpenRequest(
             connect.0,
-            &HSTRING::from("GET"),
+            &HSTRING::from(method),
             &HSTRING::from(path.as_str()),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -271,21 +302,16 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
         if request.0.is_null() {
             return Err("cannot create the request".into());
         }
-        let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
-        let _ = WinHttpAddRequestHeaders(request.0, &headers, WINHTTP_ADDREQ_FLAG_ADD);
         WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| format!("no connection ({})", e.message()))?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| format!("no answer ({})", e.message()))?;
         // Where the redirects ended.
         let mut buf = vec![0u16; 2048];
         let mut len = (buf.len() * 2) as u32;
         WinHttpQueryOption(request.0, WINHTTP_OPTION_URL, Some(buf.as_mut_ptr().cast()), &mut len).map_err(|e| e.to_string())?;
-        {
-            let final_url = String::from_utf16_lossy(&buf[..(len as usize / 2).min(buf.len())]);
-            let final_url = final_url.trim_end_matches('\0');
-            let ok = final_url.strip_prefix("https://").and_then(|r| r.split(['/', ':']).next()).is_some_and(trusted_host);
-            if !ok {
-                return Err(format!("the download was redirected to an unexpected address ({final_url})"));
-            }
+        let landed = String::from_utf16_lossy(&buf[..(len as usize / 2).min(buf.len())]).trim_end_matches('\0').to_owned();
+        let ok = landed.strip_prefix("https://").and_then(|r| r.split(['/', ':']).next()).is_some_and(trusted_host);
+        if !ok {
+            return Err(format!("the download was redirected to an unexpected address ({landed})"));
         }
         let mut status = 0u32;
         let mut len = 4u32;
@@ -301,6 +327,21 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
         if status != 200 {
             return Err(if status == 404 { "no release found".into() } else { format!("HTTP {status}") });
         }
+        if method == "HEAD" {
+            return Ok((landed, Vec::new()));
+        }
+        let mut total = 0u32;
+        let (mut len, mut index) = (4u32, 0u32);
+        let announced = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut total as *mut u32 as *mut c_void),
+            &mut len,
+            &mut index,
+        )
+        .is_ok()
+        .then_some(u64::from(total));
         let mut body = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -313,8 +354,11 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
                 return Err("the download is far larger than expected - stopped".into());
             }
             body.extend_from_slice(&buf[..read as usize]);
+            if let Some(progress) = progress {
+                progress(body.len() as u64, announced);
+            }
         }
-        Ok(body)
+        Ok((landed, body))
     }
 }
 
@@ -346,34 +390,32 @@ mod tests {
         assert!(checksum(&dup, INSTALLER).is_none());
     }
 
-    fn release(tag: &str, files: &[&str]) -> Value {
-        let assets: Vec<Value> = files
-            .iter()
-            .map(|name| {
-                serde_json::json!({ "name": name, "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/{name}") })
-            })
-            .collect();
-        serde_json::json!({ "draft": false, "prerelease": false, "tag_name": tag, "assets": assets })
+    #[test]
+    fn the_tag_comes_from_where_the_latest_page_leads() {
+        assert_eq!(tag_of("https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.6"), Some("v1.7.6"));
+        assert_eq!(tag_of("https://github.com/VDGMSTD/gearbar/releases/tag/v1.7.6"), Some("v1.7.6"));
+        // No release yet: the page leads to the list of releases.
+        assert_eq!(tag_of("https://github.com/vdgmstd/Gearbar/releases"), None);
+        for odd in [
+            "https://github.com/vdgmstd/Gearbar/releases/tag/",
+            "https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.6/extra",
+            "https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.6?x=1",
+            "https://github.com/other/Gearbar/releases/tag/v1.7.6",
+        ] {
+            assert_eq!(tag_of(odd), None, "{odd}");
+        }
     }
 
     #[test]
-    fn only_newer_complete_releases_are_offered() {
-        let all = [INSTALLER, PROGRAM, MANIFEST];
-        let found = parse_release(&release("v1.5.0", &all), "1.4.7", PROGRAM).unwrap();
-        assert_eq!((found.version.as_str(), found.file), ("v1.5.0", PROGRAM));
-        assert!(found.download.ends_with("/v1.5.0/GearBar.exe"));
-        assert!(parse_release(&release("v1.10.0", &all), "1.9.9", INSTALLER).is_some());
+    fn only_newer_releases_are_offered() {
+        assert!(newer("v1.5.0", "1.4.7"));
+        assert!(newer("v1.10.0", "1.9.9"));
         for tag in ["v1.4.7", "v1.4.6", "v1.5.0-beta", "latest"] {
-            assert!(parse_release(&release(tag, &all), "1.4.7", INSTALLER).is_none(), "{tag}");
+            assert!(!newer(tag, "1.4.7"), "{tag}");
         }
-        // Files still being uploaded, or lying elsewhere.
-        assert!(parse_release(&release("v1.5.0", &[INSTALLER]), "1.4.7", INSTALLER).is_none());
-        let mut elsewhere = release("v1.5.0", &all);
-        elsewhere["assets"][0]["browser_download_url"] = "https://example.com/GearBar-Setup.exe".into();
-        assert!(parse_release(&elsewhere, "1.4.7", INSTALLER).is_none());
-        let mut draft = release("v1.5.0", &all);
-        draft["draft"] = true.into();
-        assert!(parse_release(&draft, "1.4.7", INSTALLER).is_none());
+        assert_eq!(asset("v1.7.6", PROGRAM), "https://github.com/vdgmstd/Gearbar/releases/download/v1.7.6/GearBar.exe");
+        let release = Release { version: "v1.7.6".into(), file: PROGRAM, download: String::new(), checksum: String::new() };
+        assert_eq!(release.number(), "1.7.6");
     }
 
     #[test]
@@ -403,17 +445,31 @@ mod tests {
         }
     }
 
-    /// Downloads and checks both files of the published release; installs nothing.
+    /// Finds the published release as `check` does, then downloads and checks both of its files
+    /// with their progress; installs nothing.
     #[test]
     #[ignore]
     fn probe_download() {
-        let answer = http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest")).unwrap();
-        let latest = serde_json::from_slice(&answer).unwrap();
+        let (landed, _) = fetch("HEAD", PAGE, None).unwrap();
+        let tag = tag_of(&landed).unwrap();
+        let (_, manifest) = fetch("GET", &asset(tag, MANIFEST), None).unwrap();
+        println!("{landed} -> {tag}");
         for file in [INSTALLER, PROGRAM] {
-            let release = parse_release(&latest, "0.0.1", file).unwrap();
-            let (bytes, checksum) = download(&release).unwrap();
-            println!("{} {file}: {} bytes, {checksum}", release.version, bytes.len());
+            let checksum = checksum(std::str::from_utf8(&manifest).unwrap(), file).unwrap();
+            let release = Release { version: tag.to_owned(), file, download: asset(tag, file), checksum };
+            let steps = std::cell::RefCell::new(Vec::new());
+            let (bytes, checksum) = download(&release, &|step| steps.borrow_mut().push(step)).unwrap();
+            let steps = steps.into_inner();
+            println!(
+                "{file}: {} bytes, {checksum}, {} steps, first {:?}, last {:?}",
+                bytes.len(),
+                steps.len(),
+                steps.first(),
+                steps.last()
+            );
             assert_eq!(&bytes[..2], b"MZ");
+            assert_eq!(steps.last(), Some(&Step::Verify));
+            assert!(matches!(steps[steps.len() - 2], Step::Download(done, Some(total)) if done == total && total == bytes.len() as u64));
         }
     }
 }

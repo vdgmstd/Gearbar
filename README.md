@@ -62,7 +62,7 @@ without vendor apps running in the background.
 | ✏️ **Make it yours** | Rename devices, pick icons, hide devices from the taskbar, drag to reorder, join two connections of one device. |
 | 🧩 **About 100 native drivers** | HID, Bluetooth LE and XInput readers for Logitech, Razer, SteelSeries, HyperX, Corsair, ASUS ROG, Sony, AirPods, Keychron and many more, plus a generic fallback. |
 | ➕ **Add wireless device** | A guided setup that learns the battery report of a device GearBar does not know yet. |
-| 🔄 **Automatic updates** | New releases are downloaded from GitHub, checked and installed while nothing is in the way. Can be switched to asking first, or off. |
+| 🔄 **Updates** | New releases are announced; with your OK GearBar downloads one from GitHub, checks it and installs it, showing its progress. |
 | 🌍 **22 languages** | Follows the Windows display language; your own translations can be dropped in. |
 | 🪶 **Lightweight** | A single ~3 MB executable written in Rust. No runtime, no services, no telemetry. |
 
@@ -146,7 +146,7 @@ Dynamic Lighting. A maker's program that lights the same device, such as Razer S
 | **Notifications** | Low-battery threshold: 5 / 10 / 15 / 20 / 25 % |
 | **Bluetooth** | *Fix Bluetooth sound quality* |
 | **Backup** | Save a copy · restore from a copy · folder with the automatic copies |
-| **System** | Start with Windows · updates (check by itself, install by itself, check now) · *Copy device report* · exit |
+| **System** | Start with Windows · updates (check by itself, check now) · *Copy device report* · exit |
 
 <br clear="right">
 
@@ -159,7 +159,7 @@ hand, last levels), all settings, the battery history, your own language files a
 does not mention stay as they are, and its battery history is added to the one already there. The copy holds the names of
 your devices and monitors in plain text.
 
-Before a restore and before an update GearBar saves a copy by itself and keeps the last five; *Open folder* shows them.
+Before a restore and before an update GearBar saves a copy by itself and keeps the newest one; *Open folder* shows it.
 
 ### Adding an unknown device
 
@@ -261,9 +261,11 @@ constant streaming, write to permanent memory, need a kernel driver or are not c
 ### Updates
 
 GearBar looks for a new [release](https://github.com/vdgmstd/Gearbar/releases) shortly after it starts and then every
-six hours. It downloads the file over HTTPS, compares it with the release's `SHA256.txt` and installs it once no
-GearBar window is open and no game, film or presentation fills the screen; settings are kept. The portable
-`GearBar.exe` replaces itself in its folder. Both steps can be switched off in *Settings → System*.
+six hours (half an hour after a look that failed), without GitHub's API and its hourly limit. A new version is
+announced in a notification; click it and confirm, and GearBar downloads the file over HTTPS, compares it with the
+release's `SHA256.txt`, saves a copy of your settings and installs it, with its progress in the notification. Settings
+are kept. The portable `GearBar.exe` replaces itself in its folder. Looking by itself can be switched off in
+*Settings → System*, where *Check for updates...* looks at once.
 
 Versions up to 1.4.7 do not update themselves: install the next one by hand once.
 
