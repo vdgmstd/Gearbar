@@ -57,10 +57,14 @@ pub fn on_input(lparam: LPARAM) -> bool {
     let key = unsafe { input.data.keyboard };
     let flags = u32::from(key.Flags);
     // Pause comes as E1 1D and a num lock of its own (45, virtual key 255).
-    if flags & RI_KEY_E1 == 0
-        && key.VKey != 0xFF
-        && let Some(usage) = keys::of_scan_code(key.MakeCode, flags & RI_KEY_E0 != 0)
-    {
+    let usage = if flags & RI_KEY_E1 != 0 {
+        (key.MakeCode == 0x1D).then_some(keys::PAUSE)
+    } else if key.VKey == 0xFF {
+        None
+    } else {
+        keys::of_scan_code(key.MakeCode, flags & RI_KEY_E0 != 0)
+    };
+    if let Some(usage) = usage {
         keys::pressed(usage, flags & RI_KEY_BREAK == 0);
     }
     true

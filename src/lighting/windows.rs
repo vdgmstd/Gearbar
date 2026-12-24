@@ -150,7 +150,7 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
                 None if c.vid == RAZER => clean_name(product),
                 None => product,
             };
-            let kind = match guess_kind(&name) {
+            let mut kind = match guess_kind(&name) {
                 // "RGB Controller" is a hub, not a gamepad.
                 DeviceKind::Other | DeviceKind::Gamepad => Kind::Case,
                 known => Kind::Device(known),
@@ -161,6 +161,8 @@ fn find(colls: &[HidColl]) -> Vec<Target> {
                 effects.extend(Effect::DRAWN);
                 if reports.is_some_and(|reports| has_keys(c, &reports)) {
                     effects.push(Effect::Keys);
+                    // It said so itself, whatever its name.
+                    kind = Kind::Device(DeviceKind::Keyboard);
                 }
             }
             Some(Target {

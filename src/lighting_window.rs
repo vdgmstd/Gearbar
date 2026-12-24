@@ -246,6 +246,8 @@ pub fn close() {
     finish_slide();
     crate::tooltip::hide();
     frame::close(WINDOW.replace(HWND(std::ptr::null_mut())), DPI.get());
+    // Its button opens this window again now.
+    crate::flyout::redraw();
 }
 
 /// Shows the lights as they are now.
@@ -263,6 +265,8 @@ pub fn set_lights(lights: &[Light]) {
         true
     });
     if changed && is_open() {
+        // The page can be shorter now.
+        scroll_to(WINDOW.get(), SCROLL.get());
         frame::redraw(WINDOW.get());
     }
 }
@@ -278,6 +282,7 @@ pub fn refresh_if_open() {
     unsafe {
         let _ = SetWindowTextW(window, PCWSTR(title.as_ptr()));
     }
+    scroll_to(window, SCROLL.get());
     frame::redraw(window);
 }
 
@@ -286,6 +291,14 @@ impl View {
     fn picked(&self) -> Option<Light> {
         let rows = rows(&self.lights);
         rows.iter().find(|row| row.key == self.picked).or(rows.first()).cloned()
+    }
+
+    /// Whether `light` stands for lights of different colours.
+    fn is_mixed(&self, light: &Light) -> bool {
+        // Those `lighting::all_row` speaks of: the lit ones, or all when none is.
+        let mut colours = self.lights.iter().filter(|other| other.look.on == light.look.on).map(|other| other.look.color);
+        let first = colours.next();
+        light.kind == Kind::All && colours.any(|color| Some(color) != first)
     }
 }
 
@@ -435,7 +448,7 @@ fn render(memory: HDC, client: RECT, view: &View) -> Page {
         }
         y = desk.bottom + s(GAP);
         let card = RECT { left, top: y, right, bottom: y + controls_height(&light) };
-        draw_controls(memory, card, &light, hover, &mut page);
+        draw_controls(memory, card, &light, view.is_mixed(&light), hover, &mut page);
         y = card.bottom;
         let (plain, scenes) = effects_of(&light);
         for (effects, scenes) in [(plain, false), (scenes, true)] {
@@ -446,9 +459,9 @@ fn render(memory: HDC, client: RECT, view: &View) -> Page {
     }
     frame::draw_scrollbar(memory, client, page.height, scroll, DPI.get());
 
-    // Nothing under the caption can be hit.
+    // Nothing under the caption has a tip; `hit_at` leaves it out too.
     let caption = s(CAPTION);
-    for rect in page.hits.iter_mut().map(|(rect, _)| rect).chain(page.tips.iter_mut().map(|(rect, _)| rect)) {
+    for (rect, _) in &mut page.tips {
         rect.top = rect.top.max(caption).min(rect.bottom.max(rect.top));
     }
     let close = frame::close_button(client, DPI.get());
@@ -525,8 +538,8 @@ fn draw_list(memory: HDC, client: RECT, view: &View, hover: Option<RECT>, page: 
     }
 }
 
-/// Brightness, colour and speed.
-fn draw_controls(memory: HDC, card: RECT, light: &Light, hover: Option<RECT>, page: &mut Page) {
+/// Brightness, colour and speed; `mixed`: its lights have several colours.
+fn draw_controls(memory: HDC, card: RECT, light: &Light, mixed: bool, hover: Option<RECT>, page: &mut Page) {
     let palette = crate::theme::get();
     let look = light.look;
     outline_round(memory, card, s(6), palette.card, palette.border);
@@ -573,13 +586,13 @@ fn draw_controls(memory: HDC, card: RECT, light: &Light, hover: Option<RECT>, pa
         // The colour itself where the other lines have their values.
         let seen = look.shows_color();
         let chip = RECT { left: value_right - s(24), top: center - s(8), right: value_right, bottom: center + s(8) };
-        outline_round(memory, chip, s(4), look.color, palette.divider);
+        outline_round(memory, chip, s(4), if mixed { palette.card } else { look.color }, palette.divider);
 
         // The ready colours, under the colour slider's track.
         let center = center + s(LINE) / 2 + s(SWATCHES_LINE) / 2 - s(6);
         let cell = s(SWATCH);
         let last = SWATCHES.len() as i32 - 1;
-        let shown = seen.then_some(look.color);
+        let shown = (seen && !mixed).then_some(look.color);
         for (i, &color) in (0..).zip(&SWATCHES) {
             let x = left - cell / 2 + i * (right - left) / last;
             let rect = RECT { left: x, top: center - cell / 2, right: x + cell, bottom: center - cell / 2 + cell };
@@ -929,7 +942,13 @@ fn animate(window: HWND) {
 // ---- input -------------------------------------------------------------------------------------
 
 fn hit_at(point: POINT) -> Option<(RECT, Hit)> {
-    PAGE.with(|page| page.borrow().hits.iter().find(|(rect, _)| frame::contains(*rect, point)).cloned())
+    PAGE.with(|page| {
+        page.borrow()
+            .hits
+            .iter()
+            .find(|(rect, hit)| frame::contains(*rect, point) && (point.y >= s(CAPTION) || *hit == Hit::Close))
+            .cloned()
+    })
 }
 
 /// The text for the pointer at `point`, on the screen.
@@ -1124,6 +1143,7 @@ mod tests {
     #[test]
     fn lighting_window_renders() {
         DPI.set(144);
+        lighting::set_battery(Some((64, false)));
         let mut lights = lighting::sample();
         let (mouse, case) = (lights[1].key.clone(), lights[2].key.clone());
         let picture = |name: &str, view: &View, size: (i32, i32)| {
@@ -1133,9 +1153,10 @@ mod tests {
                 // Every part takes clicks where it is, none under the caption or outside.
                 for (rect, hit) in &page.hits {
                     assert!(rect.left >= 0 && rect.right <= client.right, "{name} {hit:?}");
-                    assert!(rect.bottom <= rect.top || rect.top >= s(CAPTION) || *hit == Hit::Close, "{name} {hit:?}");
                 }
                 PAGE.with(|slot| *slot.borrow_mut() = page);
+                let hits = (0..client.right).step_by(5).map(|x| hit_at(POINT { x, y: s(CAPTION) - 1 }));
+                assert!(hits.flatten().all(|(_, hit)| hit == Hit::Close), "{name}");
             });
         };
         let width = s(WIDTH);
@@ -1191,6 +1212,7 @@ mod tests {
         picture("none", &view, (width, page_height(&view, width)));
         assert!(PAGE.with(|page| page.borrow().hits.len()) == 1, "only the close button");
         VIEW.with(|v| *v.borrow_mut() = View::default());
+        lighting::set_battery(None);
         DPI.set(96);
     }
 

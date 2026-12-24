@@ -137,8 +137,20 @@ fn lamp(pid: u16, kind: Kind, (rows, columns): (u8, u8), row: u8, column: u8) ->
         _ if rows > 1 => (along(column, columns), 0.5 * f64::from(row) / f64::from(rows - 1)),
         _ => (along(column, columns), scenes::MIDDLE),
     };
-    let key = first_key(pid).filter(|_| rows > 4).map_or(0, |first| keys::at(row, column, first));
+    let key = if rows > 4 { key(pid, row, column) } else { 0 };
     Lamp { key, ..Lamp::at(left + width * x, y) }
+}
+
+/// The key over a lamp of a keyboard's picture; 0: none.
+fn key(pid: u16, row: u8, column: u8) -> u8 {
+    let Some(first) = first_key(pid) else { return 0 };
+    match (pid, row, column) {
+        // The space bar and the keys after it are one column further left, then comes a logo.
+        (0x0228 | 0x0241 | 0x024E, 5, 6..=11) => keys::at(row, column + 1, first) * u8::from(column < 11),
+        // So are the last two of the number pad.
+        (0x02A6, 5, 17..) => keys::at(row, column + 1, first),
+        _ => keys::at(row, column, first),
+    }
 }
 
 /// The column of Esc on keyboards whose keys are laid out like all others (OpenRGB's maps); the
@@ -307,6 +319,17 @@ mod tests {
     use crate::device::DeviceKind;
 
     const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100, tinted: false };
+
+    #[test]
+    fn keys_of_the_bottom_row() {
+        // Space, right Alt.
+        let of = |pid: u16| [6, 7, 8, 10, 11, 12].map(|column| key(pid, 5, column));
+        assert_eq!(of(0x0221), [0, 0x2C, 0, 0, 0xE6, 0xE7]);
+        assert_eq!(of(0x024E), [0x2C, 0, 0, 0xE6, 0, 0xE7]);
+        assert_eq!(key(BLACKWIDOW_V4_PRO, 5, 8), 0x2C);
+        assert_eq!([18, 19].map(|column| key(0x02A6, 5, column)), [0x62, 0x63]);
+        assert_eq!(key(0x00AB, 0, 0), 0);
+    }
 
     #[test]
     fn regions_of_both_checked_devices() {

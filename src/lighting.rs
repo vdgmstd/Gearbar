@@ -590,7 +590,8 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
         let mut worker = Worker::new(chosen);
         let mut check = false;
         loop {
-            let first = if check {
+            // Streams are looked after too: one can end by itself.
+            let first = if check || !worker.streams.is_empty() {
                 match receive.recv_timeout(CHECK_AFTER) {
                     Ok(command) => Some(command),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -603,8 +604,11 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
                 }
             };
             let Some(first) = first else {
-                check = false;
-                if worker.check() {
+                let ended = worker.streams.values().any(Stream::taken);
+                if ended {
+                    worker.scan(&Again::No);
+                }
+                if std::mem::take(&mut check) && worker.check() || ended {
                     if send.send(worker.found()).is_err() {
                         return;
                     }

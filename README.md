@@ -64,7 +64,7 @@ without vendor apps running in the background.
 | ➕ **Add wireless device** | A guided setup that learns the battery report of a device GearBar does not know yet. |
 | 🔄 **Automatic updates** | New releases are downloaded from GitHub, checked and installed while nothing is in the way. Can be switched to asking first, or off. |
 | 🌍 **22 languages** | Follows the Windows display language; your own translations can be dropped in. |
-| 🪶 **Lightweight** | A single ~2.5 MB executable written in Rust. No runtime, no services, no telemetry. |
+| 🪶 **Lightweight** | A single ~3 MB executable written in Rust. No runtime, no services, no telemetry. |
 
 ## Installation
 
@@ -117,6 +117,8 @@ At the bottom of the flyout:
 - **Add wireless device**: guided setup for an unsupported device (see below).
 - **Settings**: opens the settings window.
 - **📌 Pin** keeps the flyout open while you work.
+
+<img src="docs/screenshots/lighting.png" width="640" alt="Lighting window">
 
 **Lighting** switches all lights off and on. *Set up lighting* opens a window with every light GearBar can control:
 brightness, colour, effects and scenes, shown on a small moving picture of your desk, for one light or for all at once.

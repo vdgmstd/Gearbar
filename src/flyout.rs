@@ -542,7 +542,7 @@ fn close_settings_panel() {
         unsafe {
             let _ = KillTimer(Some(parent), SETTINGS_HOVER_TIMER);
             let _ = KillTimer(Some(parent), SETTINGS_CLOSE_TIMER);
-            let _ = SetCapture(parent);
+            rest_capture(parent);
         }
     }
 }
@@ -746,7 +746,7 @@ fn open(
         // The frame capture test shows the flyout without taking focus or the mouse.
         if !cfg!(test) || !PASSIVE.get() {
             let _ = SetForegroundWindow(window);
-            let _ = SetCapture(window);
+            rest_capture(window);
             let _ = SetTimer(Some(window), OUTSIDE_TIMER, 50, None);
         }
         let _ = InvalidateRect(Some(window), None, false);
@@ -2940,10 +2940,8 @@ fn close_picker(window: HWND) -> bool {
     }
     PICKER_HITS.set(Vec::new());
     BUTTON_HOVER.set(None);
-    unsafe {
-        if !settings_is_open() && !cascade_is_open() {
-            let _ = SetCapture(window);
-        }
+    if !settings_is_open() && !cascade_is_open() {
+        rest_capture(window);
     }
     let key = picker_key();
     animate_picker(window, false, move || {
@@ -3286,7 +3284,7 @@ fn destroy_edit(_emit_cancel: bool) {
         unsafe {
             let _ = InvalidateRect(Some(parent), None, false);
             if !settings_is_open() && !cascade_is_open() {
-                let _ = SetCapture(parent);
+                rest_capture(parent);
             }
         }
     }
@@ -3512,7 +3510,27 @@ fn update_row_drag(window: HWND, point: POINT) -> bool {
     true
 }
 
+/// Whose the mouse is while nothing is dragged: the flyout's, to notice clicks beside it, but not
+/// while it is pinned: those are meant for other windows then, GearBar's own among them.
+fn rest_capture(window: HWND) {
+    unsafe {
+        if !PINNED.get() {
+            let _ = SetCapture(window);
+        } else if GetCapture() == window {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+/// Draws the flyout again, if it is open.
+pub fn redraw() {
+    crate::frame::redraw(WINDOW.get());
+}
+
 fn finish_row_drag(window: HWND) -> Option<String> {
+    if PINNED.get() {
+        rest_capture(window);
+    }
     let drag = ROW_DRAG.with(|d| d.borrow_mut().take());
     INSERT_Y.set(-1);
     let drag = drag?;
@@ -3527,7 +3545,7 @@ fn finish_row_drag(window: HWND) -> Option<String> {
     unsafe {
         let _ = InvalidateRect(Some(window), None, false);
         if !settings_is_open() && !cascade_is_open() && !editing() {
-            let _ = SetCapture(window);
+            rest_capture(window);
         }
     }
     None
@@ -4621,6 +4639,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                         slide_speed(window, point.x, track, false);
                     } else {
                         finish_slide();
+                        rest_capture(window);
                         let _ = InvalidateRect(Some(window), None, false);
                     }
                     crate::tooltip::hide();
@@ -4719,6 +4738,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                 // Release: keep the value.
                 if let Some(track) = SLIDER_DRAG.take() {
                     slide_speed(window, client_point(lparam).x, track, true);
+                    rest_capture(window);
                 }
                 LRESULT(0)
             }
@@ -4745,6 +4765,9 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                     } else {
                         ROW_DRAG.with(|d| *d.borrow_mut() = None);
                         INSERT_Y.set(-1);
+                        if PINNED.get() {
+                            rest_capture(window);
+                        }
                         if !point_inside_ui({
                             let mut screen = point;
                             let _ = ClientToScreen(window, &mut screen);
@@ -4769,6 +4792,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                     LRESULT(0)
                 } else if let Some(ChromeHit::Pin) = hit_row(point).and_then(|r| r.chrome) {
                     PINNED.set(!PINNED.get());
+                    rest_capture(window);
                     let _ = InvalidateRect(Some(window), None, false);
                     LRESULT(0)
                 } else if editing() {
@@ -4817,7 +4841,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                                 } else if row.eye.is_some_and(|r| point_in_rect(point, r)) {
                                     emit(Action::ToggleVisibility(click_key));
                                     if !settings_is_open() && !cascade_is_open() {
-                                        let _ = SetCapture(window);
+                                        rest_capture(window);
                                     }
                                     LRESULT(0)
                                 } else {
@@ -4887,7 +4911,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                             if let Some(key) = row.device_key {
                                 emit(Action::ToggleVisibility(key));
                                 if !settings_is_open() && !cascade_is_open() {
-                                    let _ = SetCapture(window);
+                                    rest_capture(window);
                                 }
                             }
                             LRESULT(0)
@@ -4913,7 +4937,7 @@ unsafe extern "system" fn flyout_proc(window: HWND, message: u32, wparam: WPARAM
                             emit(action);
                             if keep_open {
                                 if !settings_is_open() && !cascade_is_open() {
-                                    let _ = SetCapture(window);
+                                    rest_capture(window);
                                 }
                             } else {
                                 close();
@@ -6670,6 +6694,7 @@ mod tests {
         for (name, part, light) in [("folded", 0.0, false), ("half", 0.5, false), ("open", 1.0, false), ("open-light", 1.0, true)] {
             crate::theme::set_light(light);
             LIGHTS_ANIM.set(Some(part));
+            LIGHTS_OPEN.set(part == 1.0);
             let height = content_height(&view.readings, &view.audio);
             render_to(&format!("flyout-lights-{name}"), width, height, |memory, client| {
                 let (hits, _) = render(memory, client, &view);
