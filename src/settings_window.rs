@@ -4,9 +4,8 @@
 //! it and calls [`refresh_if_open`] with the new state.
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -18,27 +17,22 @@ use gearbar::ui_fonts;
 use gearbar::util::wide;
 
 use crate::flyout::{Action, SettingsState};
+use crate::frame::{self, CAPTION, ICON_GAP, SIDE, client_point, text_centered, text_out, text_width};
 use crate::preferences::{DisplayPlacement, KEEP_LAST_CHOICES, LOW_BATTERY_CHOICES};
 use crate::{dpi, fluent, strip};
 
 const CLASS: PCWSTR = w!("GearBarSettingsWindow");
 /// Logical (96 DPI) layout.
 const WIDTH: i32 = 600;
-const CAPTION: i32 = 40;
-const CLOSE_W: i32 = 46;
 const PAGE_TITLE: i32 = 56;
-const SIDE: i32 = 20;
 const GROUP_TITLE: i32 = 40;
 const ROW: i32 = 52;
 const CARD_GAP: i32 = 12;
 const BOTTOM: i32 = 20;
 const INNER: i32 = 16;
 const CONTROL_H: i32 = 32;
-/// A 16 px icon and the gap after it, before its text (caption, group headings, picks).
+/// An icon before a text (group headings, picks).
 const ICON: i32 = 16;
-const ICON_GAP: i32 = 12;
-/// The app icon in the caption: as big as the list's header icon (and the device icons there).
-const BRAND: i32 = 24;
 
 const GLYPH_TASKBAR: char = '\u{E90E}';
 const GLYPH_APPEARANCE: char = '\u{E790}';
@@ -240,14 +234,6 @@ fn content_height(state: &SettingsState) -> i32 {
     s(PAGE_TITLE) + rows + s(BOTTOM)
 }
 
-fn work_area(point: POINT) -> RECT {
-    unsafe {
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(monitor, &mut info).as_bool() { info.rcWork } else { RECT { left: 0, top: 0, right: 1280, bottom: 720 } }
-    }
-}
-
 /// A group's card: its rows, the language list only as far as it has unfolded.
 fn card_height(group: &Group) -> i32 {
     let picks = group.rows.iter().filter(|row| matches!(row.control, Control::Pick(..))).count() as i32;
@@ -348,8 +334,6 @@ fn toggle_languages(window: HWND) {
     let _ = window;
 }
 
-/// Thickness of the resizing border around the window (96-dpi px).
-const RESIZE_BORDER: i32 = 6;
 /// The smallest the window can be resized to (96-dpi px).
 const MIN_W: i32 = 420;
 const MIN_H: i32 = 320;
@@ -392,79 +376,21 @@ pub fn under_dialog<T>(dialog: impl FnOnce() -> T) -> T {
 pub fn open(state: SettingsState) {
     if is_open() {
         refresh_if_open(state);
-        unsafe {
-            let window = WINDOW.get();
-            let _ = ShowWindow(window, SW_RESTORE);
-            let _ = SetForegroundWindow(window);
-        }
+        frame::show_again(WINDOW.get());
         return;
     }
+    let mut cursor = POINT::default();
     unsafe {
-        let instance = GetModuleHandleW(None).ok();
-        let brand = crate::app_icon::load();
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.map(|h| h.into()).unwrap_or_default(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: brand,
-            hIconSm: brand,
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&class);
-        let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
-        DPI.set(dpi::effective_at_point(cursor));
-        SCROLL.set(0);
-        HOVER.set(usize::MAX);
-        LANGUAGES_OPEN.set(false);
-        let area = work_area(cursor);
-        let width = s(WIDTH).min(area.right - area.left - s(24));
-        let height = window_height(&state, area);
-        STATE.with(|st| *st.borrow_mut() = Some(state));
-        let x = area.left + (area.right - area.left - width) / 2;
-        let y = area.top + (area.bottom - area.top - height) / 2;
-        let title = wide(&format!("{} — GearBar", tr("Settings")));
-        let Ok(window) = CreateWindowExW(
-            WS_EX_APPWINDOW,
-            CLASS,
-            PCWSTR(title.as_ptr()),
-            WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
-            x,
-            y,
-            width,
-            height,
-            None,
-            None,
-            instance.map(|h| h.into()),
-            None,
-        ) else {
-            return;
-        };
-        WINDOW.set(window);
-        crate::app_icon::apply_to_window(window);
-        apply_chrome(window);
-        // Windows 11 windows open with a short fade and a slight rise.
-        crate::anim::fade_in(window, 0, s(crate::anim::WINDOW_RISE));
-        let _ = ShowWindow(window, SW_SHOW);
-        let _ = SetForegroundWindow(window);
     }
-}
-
-fn apply_chrome(window: HWND) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
-    unsafe {
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            window,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const core::ffi::c_void,
-            size_of_val(&corner) as u32,
-        );
-    }
-    fluent::prepare_popup(window);
+    DPI.set(dpi::effective_at_point(cursor));
+    SCROLL.set(0);
+    HOVER.set(usize::MAX);
+    LANGUAGES_OPEN.set(false);
+    let area = frame::work_area(cursor);
+    let size = (s(WIDTH).min(area.right - area.left - s(24)), window_height(&state, area));
+    STATE.with(|st| *st.borrow_mut() = Some(state));
+    frame::open(CLASS, Some(window_proc), &tr("Settings"), size, area, |window| WINDOW.set(window), DPI.get());
 }
 
 pub fn refresh_if_open(state: SettingsState) {
@@ -489,76 +415,11 @@ fn close() {
         return;
     }
     WINDOW.set(HWND(std::ptr::null_mut()));
-    if !window.is_invalid() && unsafe { IsWindow(Some(window)) }.as_bool() {
-        // Fade out with a slight drop, then go.
-        crate::anim::fade_out(window, 0, s(crate::anim::WINDOW_SINK), move || unsafe {
-            let _ = DestroyWindow(window);
-        });
-    }
+    frame::close(window, DPI.get());
 }
 
 fn rgb(color: [u8; 3]) -> u32 {
     fluent::rgb(color)
-}
-
-fn text_width(hdc: HDC, text: &str) -> i32 {
-    let wide_text: Vec<u16> = text.encode_utf16().collect();
-    let mut size = SIZE::default();
-    unsafe {
-        let _ = GetTextExtentPoint32W(hdc, &wide_text, &mut size);
-    }
-    size.cx
-}
-
-fn text_out(hdc: HDC, x: i32, y: i32, text: &str) {
-    let wide_text: Vec<u16> = text.encode_utf16().collect();
-    unsafe {
-        let _ = TextOutW(hdc, x, y, &wide_text);
-    }
-}
-
-/// Draw `text` centred on (`cx`, `cy`) with the selected font.
-fn text_centered(hdc: HDC, cx: i32, cy: i32, text: &str) {
-    let width = text_width(hdc, text);
-    text_out(hdc, cx - width / 2, ui_fonts::cap_centered_y(hdc, cy), text);
-}
-
-fn paint(window: HWND) {
-    let Some(state) = STATE.with(|st| st.borrow().clone()) else { return };
-    unsafe {
-        let mut client = RECT::default();
-        if GetClientRect(window, &mut client).is_err() {
-            return;
-        }
-        let hdc = GetDC(Some(window));
-        let memory = CreateCompatibleDC(Some(hdc));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: client.right,
-                biHeight: -client.bottom,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(bitmap) = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(memory);
-            let _ = ReleaseDC(Some(window), hdc);
-            return;
-        };
-        let previous = SelectObject(memory, bitmap.into());
-        let hits = render(memory, client, &state);
-        HITS.with(|slot| *slot.borrow_mut() = hits);
-        fluent::present(window, hdc, memory, bits, client.right, client.bottom);
-        let _ = SelectObject(memory, previous);
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(memory);
-        let _ = ReleaseDC(Some(window), hdc);
-    }
 }
 
 /// Draws the window into `memory` (a DC holding a `client`-sized bitmap); returns the hit areas.
@@ -572,7 +433,6 @@ fn render(memory: HDC, client: RECT, state: &SettingsState) -> Vec<(RECT, Hit)> 
         let _ = DeleteObject(bg.into());
         SetBkMode(memory, TRANSPARENT);
 
-        let caption_font = ui_fonts::ui_regular(-s(12));
         let page_font = ui_fonts::ui_semibold(-s(26));
         let group_font = ui_fonts::ui_semibold(-s(14));
         let body = ui_fonts::ui_regular(-s(14));
@@ -747,52 +607,19 @@ fn render(memory: HDC, client: RECT, state: &SettingsState) -> Vec<(RECT, Hit)> 
         }
 
         // Overlay scroll indicator (Windows 11 style) while the content does not fit.
-        let total = s(CAPTION) + content_height(state);
-        if total > client.bottom {
-            let track_top = s(CAPTION) + s(4);
-            let track = (client.bottom - s(4) - track_top).max(1);
-            let thumb = (track * (client.bottom - s(CAPTION)) / (total - s(CAPTION))).max(s(24)).min(track);
-            let range = (total - client.bottom).max(1);
-            let top = track_top + (track - thumb) * scroll.min(range) / range;
-            let bar = RECT { left: client.right - s(6), top, right: client.right - s(3), bottom: top + thumb };
-            fluent::fill_round(memory, bar, s(2), palette.text_muted);
-        }
+        frame::draw_scrollbar(memory, client, s(CAPTION) + content_height(state), scroll, DPI.get());
 
         // Caption bar on top of the scrolled content.
-        let caption = RECT { left: 0, top: 0, right: client.right, bottom: s(CAPTION) };
-        let caption_brush = CreateSolidBrush(COLORREF(palette.bg));
-        let _ = FillRect(memory, &caption, caption_brush);
-        let _ = DeleteObject(caption_brush.into());
-        // The caption keeps the page's left margin and icon-to-text gap.
-        crate::app_icon::draw(memory, s(SIDE), (s(CAPTION) - s(BRAND)) / 2, s(BRAND));
-        let _ = SelectObject(memory, caption_font.into());
-        SetTextColor(memory, COLORREF(palette.text_secondary));
-        text_out(memory, s(SIDE) + s(BRAND) + s(ICON_GAP), ui_fonts::cap_centered_y(memory, s(CAPTION) / 2), "GearBar");
-        let close_rect = RECT { left: client.right - s(CLOSE_W), top: 0, right: client.right, bottom: s(CAPTION) };
         let close_index = hits.len();
-        let close_hover = hover == close_index;
-        if close_hover {
-            let brush = CreateSolidBrush(COLORREF(rgb([0xC4, 0x2B, 0x1C])));
-            let _ = FillRect(memory, &close_rect, brush);
-            let _ = DeleteObject(brush.into());
-        }
-        let glyph = s(10);
-        icons::draw_glyph(
-            memory,
-            '\u{E8BB}',
-            (close_rect.left + close_rect.right - glyph) / 2,
-            (s(CAPTION) - glyph) / 2,
-            glyph,
-            if close_hover { COLORREF(0x00ff_ffff) } else { COLORREF(palette.icon) },
-        );
-        hits.push((close_rect, Hit::Close));
+        frame::draw_caption(memory, client, hover == close_index, DPI.get());
+        hits.push((frame::close_button(client, DPI.get()), Hit::Close));
         // Content hits under the caption are not clickable.
         for (rect, _) in hits.iter_mut().take(close_index) {
             if rect.top < s(CAPTION) {
                 rect.top = s(CAPTION).min(rect.bottom);
             }
         }
-        for font in [caption_font, page_font, group_font, body, small] {
+        for font in [page_font, group_font, body, small] {
             let _ = DeleteObject(font.into());
         }
         hits
@@ -801,58 +628,28 @@ fn render(memory: HDC, client: RECT, state: &SettingsState) -> Vec<(RECT, Hit)> 
 
 fn hit_at(point: POINT) -> Option<(usize, Hit)> {
     HITS.with(|hits| {
-        hits.borrow()
-            .iter()
-            .enumerate()
-            .find(|(_, (rect, _))| point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom)
-            .map(|(index, (_, hit))| (index, hit.clone()))
+        hits.borrow().iter().enumerate().find(|(_, (rect, _))| frame::contains(*rect, point)).map(|(index, (_, hit))| (index, hit.clone()))
     })
-}
-
-fn client_point(lparam: LPARAM) -> POINT {
-    POINT { x: (lparam.0 & 0xffff) as i16 as i32, y: ((lparam.0 >> 16) & 0xffff) as i16 as i32 }
 }
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match message {
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let _ = BeginPaint(window, &mut ps);
-                paint(window);
-                let _ = EndPaint(window, &ps);
+                if let Some(state) = STATE.with(|st| st.borrow().clone()) {
+                    frame::paint_window(window, 0, |memory, client| {
+                        let hits = render(memory, client, &state);
+                        HITS.with(|slot| *slot.borrow_mut() = hits);
+                        Vec::new()
+                    });
+                } else {
+                    let _ = ValidateRect(Some(window), None);
+                }
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_NCACTIVATE => fluent::nc_activate(window, wparam, lparam),
-            WM_NCHITTEST => {
-                // Resize by the edges, drag by the caption bar except over the close button.
-                let mut point = POINT { x: (lparam.0 & 0xffff) as i16 as i32, y: ((lparam.0 >> 16) & 0xffff) as i16 as i32 };
-                let _ = ScreenToClient(window, &mut point);
-                let mut client = RECT::default();
-                let _ = GetClientRect(window, &mut client);
-                let border = s(RESIZE_BORDER);
-                let (left, right) = (point.x < border, point.x >= client.right - border);
-                let (top, bottom) = (point.y < border, point.y >= client.bottom - border);
-                let edge = match (left, right, top, bottom) {
-                    (true, _, true, _) => Some(HTTOPLEFT),
-                    (_, true, true, _) => Some(HTTOPRIGHT),
-                    (true, _, _, true) => Some(HTBOTTOMLEFT),
-                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
-                    (true, ..) => Some(HTLEFT),
-                    (_, true, ..) => Some(HTRIGHT),
-                    (_, _, true, _) => Some(HTTOP),
-                    (_, _, _, true) => Some(HTBOTTOM),
-                    _ => None,
-                };
-                if let Some(edge) = edge {
-                    LRESULT(edge as isize)
-                } else if point.y >= 0 && point.y < s(CAPTION) && point.x < client.right - s(CLOSE_W) {
-                    LRESULT(HTCAPTION as isize)
-                } else {
-                    DefWindowProcW(window, message, wparam, lparam)
-                }
-            }
+            WM_NCHITTEST => frame::hit_test(window, lparam, DPI.get()).unwrap_or_else(|| DefWindowProcW(window, message, wparam, lparam)),
             WM_MOUSEMOVE => {
                 let mut track =
                     TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };

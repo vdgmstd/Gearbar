@@ -46,10 +46,11 @@ const TID_3F: &[u16] = &[
     0x006B, 0x006E, 0x006F, 0x0070, 0x0071, 0x0072, 0x0073, 0x0078, 0x007A, 0x007B, 0x007C, 0x007D, 0x008A, 0x0C01, 0x0C02, 0x0C04, 0x0C05,
     0x0F08, 0x0F09, 0x0517, 0x0518, 0x007E,
 ];
+const WIRELESS_KEYBOARDS: u8 = 0x9F;
 const TID_9F: &[u16] = &[0x0271, 0x02D2, 0x02D5, 0x0290, 0x0296];
 
 fn transaction_id(pid: u16) -> Option<u8> {
-    [(TID_1F, 0x1F), (TID_3F, 0x3F), (TID_9F, 0x9F)].into_iter().find(|(pids, _)| pids.contains(&pid)).map(|(_, tid)| tid)
+    [(TID_1F, 0x1F), (TID_3F, 0x3F), (TID_9F, WIRELESS_KEYBOARDS)].into_iter().find(|(pids, _)| pids.contains(&pid)).map(|(_, tid)| tid)
 }
 
 /// The last gate before the device: only the commands above, never a saved slot, an effect that
@@ -159,7 +160,7 @@ impl Painter for Picture {
 
     fn pace(&self) -> Duration {
         // A mouse gets its pictures by radio, and has few lamps.
-        Duration::from_millis(if self.lamps.len() > self.columns { 45 } else { 80 })
+        Duration::from_millis(if self.lamps.len() > self.columns && self.tid != WIRELESS_KEYBOARDS { 45 } else { 80 })
     }
 
     fn paint(&mut self, colours: &[[u8; 3]], look: &Look) -> Shown {
@@ -178,7 +179,11 @@ impl Painter for Picture {
             colours.chunks(self.columns).enumerate().map(|(row, colours)| (0x03, row_args(row as u8, colours))).collect();
         commands.push((0x02, SHOW_ROWS.to_vec()));
         // A receiver drops what comes while it still passes something on.
-        let pause = if commands.len() > 2 { 1 } else { 8 };
+        let pause = match (commands.len(), self.tid) {
+            (3.., WIRELESS_KEYBOARDS) => 5,
+            (3.., _) => 1,
+            _ => 8,
+        };
         let safe = commands.iter().all(|(id, args)| allowed_in_picture(*id, args));
         if safe && razer::lighting_stream(&self.device, self.tid, &commands, pause) { Shown::Yes } else { Shown::Failed }
     }
@@ -287,7 +292,7 @@ mod tests {
     use super::*;
     use crate::device::DeviceKind;
 
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
 
     #[test]
     fn regions_of_both_checked_devices() {

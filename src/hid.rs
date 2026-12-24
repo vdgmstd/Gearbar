@@ -159,7 +159,8 @@ pub fn enum_hid() -> Vec<HidColl> {
     out
 }
 
-/// The feature reports of a collection as (the usage of the group they hold, report ID).
+/// The feature reports of a collection as (the usage of the group they hold, report ID); groups of
+/// another usage page than the collection's are left out.
 pub fn feature_reports(c: &HidColl) -> Vec<(u16, u8)> {
     let mut found = Vec::new();
     unsafe {
@@ -169,7 +170,8 @@ pub fn feature_reports(c: &HidColl) -> Vec<(u16, u8)> {
             let mut count = c.n_feature_value_caps;
             let mut caps = vec![HIDP_VALUE_CAPS::default(); count as usize];
             if count > 0 && HidP_GetValueCaps(HidP_Feature, caps.as_mut_ptr(), &mut count, pp).is_ok() {
-                found.extend(caps.iter().take(count as usize).map(|cap| (cap.LinkUsage, cap.ReportID)));
+                let own = caps.iter().take(count as usize).filter(|cap| cap.LinkUsagePage == c.page());
+                found.extend(own.map(|cap| (cap.LinkUsage, cap.ReportID)));
             }
             let _ = HidD_FreePreparsedData(pp);
         }

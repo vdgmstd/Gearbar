@@ -1,5 +1,6 @@
 //! Shows the effects GearBar draws (`scenes`): one thread per light, which sends picture after
 //! picture until it is told to stop.
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -15,6 +16,10 @@ pub(super) trait Painter {
     fn pace(&self) -> Duration;
     /// Shows a picture, with the look's brightness.
     fn paint(&mut self, colours: &[[u8; 3]], look: &Look) -> Shown;
+    /// Whether the user gave the light to somebody else meanwhile: nothing is drawn any more then.
+    fn taken(&self) -> bool {
+        false
+    }
     /// Gives the light back to the device.
     fn leave(&mut self) {}
 }
@@ -34,22 +39,31 @@ enum End {
     Abandon,
 }
 
+/// How far a stream is: it has not reached the light yet, draws on it, or found it taken.
+const OPENING: u8 = 0;
+const DRAWING: u8 = 1;
+const TAKEN: u8 = 2;
+
 pub(super) struct Stream {
     /// Path of the collection it writes to.
     path: String,
-    look: Arc<Mutex<Look>>,
+    /// The look, and what its scene's clock is ahead of the real one (`scenes::Clocks`).
+    look: Arc<Mutex<(Look, f64)>>,
+    state: Arc<AtomicU8>,
     end: Sender<End>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Stream {
-    pub fn start(target: &Target, open: Open, look: Look) -> Stream {
-        let shared = Arc::new(Mutex::new(look));
+    pub fn start(target: &Target, open: Open, look: Look, ahead: f64) -> Stream {
+        let shared = Arc::new(Mutex::new((look, ahead)));
+        let state = Arc::new(AtomicU8::new(OPENING));
         let (end, ended) = mpsc::channel();
-        let (target, look) = (target.clone(), shared.clone());
+        let (target, look, stage) = (target.clone(), shared.clone(), state.clone());
         let path = target.coll.path.clone();
         let thread = std::thread::spawn(move || {
-            let mut painter: Option<Box<dyn Painter>> = None;
+            // One that failed is kept until there is a new one: it can still give the light back.
+            let (mut painter, mut failed): (Option<Box<dyn Painter>>, bool) = (None, false);
             let (mut last, mut sent) = (None, Instant::now());
             let mut wait = Duration::ZERO;
             loop {
@@ -64,16 +78,21 @@ impl Stream {
                     Ok(End::Abandon) | Err(RecvTimeoutError::Disconnected) => return,
                 }
                 let begun = Instant::now();
-                if painter.is_none() {
-                    painter = open(&target);
-                    last = None;
+                if painter.as_ref().is_some_and(|painter| painter.taken()) {
+                    stage.store(TAKEN, Ordering::Release);
+                    return;
                 }
-                let Some(light) = &mut painter else {
-                    wait = RETRY;
-                    continue;
-                };
-                let look = *look.lock().unwrap_or_else(|e| e.into_inner());
-                let picture = (picture(light.lamps(), &look), look);
+                if painter.is_none() || failed {
+                    let Some(new) = open(&target) else {
+                        wait = RETRY;
+                        continue;
+                    };
+                    (painter, failed, last) = (Some(new), false, None);
+                    stage.store(DRAWING, Ordering::Release);
+                }
+                let Some(light) = &mut painter else { continue };
+                let (look, ahead) = *look.lock().unwrap_or_else(|e| e.into_inner());
+                let picture = (picture(light.lamps(), &look, ahead), look);
                 let pace = light.pace();
                 wait = pace.saturating_sub(begun.elapsed()).max(Duration::from_millis(5));
                 if last.as_ref() == Some(&picture) && sent.elapsed() < REPEAT {
@@ -87,12 +106,10 @@ impl Stream {
                     wait = RETRY;
                     last = None;
                 }
-                if shown == Shown::Failed {
-                    painter = None;
-                }
+                failed = shown == Shown::Failed;
             }
         });
-        Stream { path, look: shared, end, thread: Some(thread) }
+        Stream { path, look: shared, state, end, thread: Some(thread) }
     }
 
     /// Whether it still writes to where the light is now.
@@ -100,8 +117,23 @@ impl Stream {
         self.path == target.coll.path && self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
     }
 
-    pub fn change(&self, look: Look) {
-        *self.look.lock().unwrap_or_else(|e| e.into_inner()) = look;
+    pub fn change(&self, look: Look, ahead: f64) {
+        *self.look.lock().unwrap_or_else(|e| e.into_inner()) = (look, ahead);
+    }
+
+    /// Whether it has taken the light over: before that, the light still shows its old look.
+    pub fn drawing(&self) -> bool {
+        self.state.load(Ordering::Acquire) != OPENING
+    }
+
+    /// Whether it ended because the user gave the light to somebody else.
+    pub fn taken(&self) -> bool {
+        self.state.load(Ordering::Acquire) == TAKEN
+    }
+
+    /// Tells it to end without waiting for it; `stop` waits.
+    pub fn stop_soon(&self) {
+        let _ = self.end.send(End::Leave);
     }
 
     /// Ends it, and returns once the last picture is through: what comes next is shown after it.
@@ -121,8 +153,8 @@ impl Stream {
     }
 }
 
-fn picture(lamps: &[Lamp], look: &Look) -> Vec<[u8; 3]> {
-    let now = Moment::now();
+fn picture(lamps: &[Lamp], look: &Look, ahead: f64) -> Vec<[u8; 3]> {
+    let now = Moment::now(look, ahead);
     lamps.iter().enumerate().map(|(i, lamp)| scenes::paint(look.effect, *lamp, (i, lamps.len()), look.rgb(), &now)).collect()
 }
 
@@ -168,10 +200,10 @@ mod tests {
         };
         let look = Look { effect: Effect::Wave, brightness: 70, ..Look::UNTOUCHED };
         let open: Open = |_| Some(Box::new(Paper([Lamp { x: 0.0, y: 0.0 }, Lamp { x: 1.0, y: 0.0 }], 0)));
-        let stream = Stream::start(&target, open, look);
+        let stream = Stream::start(&target, open, look, 0.0);
         assert!(stream.serves(&target));
         std::thread::sleep(RETRY + Duration::from_millis(200));
-        stream.change(Look { brightness: 30, ..look });
+        stream.change(Look { brightness: 30, ..look }, 0.0);
         std::thread::sleep(Duration::from_millis(100));
         stream.stop();
         let shown = SHOWN.lock().unwrap();

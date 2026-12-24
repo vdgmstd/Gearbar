@@ -20,12 +20,12 @@
 //!
 //!   02 attributes      [1] lamps, u16; [3] width, [7] height, [11] depth, [19] least interval in us
 //!   20 lamp request    [1] lamp, u16: the next response is about this one, then the ones after it
-//!   22 lamp response   [1] lamp, u16; [3] x, [7] y
+//!   22 lamp response   [1] lamp, u16; [3] x, [7] y; [23] levels of R, G, B, I; [27] takes colours
 //!   50 multi update    [1] lamps in it, 1-8; [2] 1: show; [3] their numbers, u16; [19] R G B I each
 //!   70 control         [1] 0: the program sets the lamps; 1: the device does
 //!
 //! Checked on a Gigabyte B850M EAGLE WIFI7 (048D:5711).
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::scenes::{self, Lamp};
 use super::stage::Painter;
@@ -84,6 +84,7 @@ fn look_of(s: Stored) -> Look {
         },
         color: s.color & 0x00FF_FFFF,
         brightness: if brightness == 0 { 100 } else { brightness },
+        ..Look::UNTOUCHED
     }
 }
 
@@ -216,15 +217,50 @@ fn word(report: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([report[at], report[at + 1], report[at + 2], report[at + 3]])
 }
 
+/// The highest red, green, blue and intensity a lamp takes: a report with more in it is ignored as
+/// a whole. A lamp of a fixed colour only has the intensity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Levels {
+    most: [u8; 4],
+    coloured: bool,
+}
+
+impl Levels {
+    const FULL: Levels = Levels { most: [255; 4], coloured: true };
+
+    fn told(lamp: &[u8]) -> Levels {
+        Levels { most: [lamp[23], lamp[24], lamp[25], lamp[26]], coloured: lamp[27] != 0 }
+    }
+
+    /// `rgb` as this lamp takes it.
+    fn fit(self, rgb: [u8; 3]) -> [u8; 4] {
+        let part = |c: u8, most: u8| ((u32::from(c) * u32::from(most) + 127) / 255) as u8;
+        let [red, green, blue, light] = self.most;
+        if self.coloured {
+            [part(rgb[0], red), part(rgb[1], green), part(rgb[2], blue), light]
+        } else {
+            [0, 0, 0, part(rgb.into_iter().max().unwrap_or(0), light)]
+        }
+    }
+}
+
+/// The device is told this often that GearBar sets its lamps: Windows hands it back to itself when
+/// a program that used it closes.
+const HOLD: Duration = Duration::from_secs(2);
+
 struct Array {
     device: HidDev,
     reports: Reports,
     lamps: Vec<Lamp>,
+    levels: Vec<Levels>,
     pace: Duration,
-    /// The colours shown, and how many pictures were sent whole: the first after taking over can
+    /// Its settings in the registry.
+    subkey: String,
+    /// What was sent last, and how many pictures were sent whole: the first after taking over can
     /// get lost.
-    shown: Vec<[u8; 3]>,
+    shown: Vec<[u8; 4]>,
     whole: u8,
+    held: Instant,
 }
 
 fn open(target: &Target) -> Option<Box<dyn Painter>> {
@@ -236,7 +272,7 @@ fn open(target: &Target) -> Option<Box<dyn Painter>> {
     if !(1..=MAX_LAMPS).contains(&count) {
         return None;
     }
-    let lamps = places(&device, &reports, count, scenes::place(target.kind));
+    let (lamps, levels) = lamps(&device, &reports, count, scenes::place(target.kind));
     // Windows lets go first, or both would draw.
     let subkey = settings_of(&target.coll.path);
     if stored(&subkey)?.enabled != 0 {
@@ -253,25 +289,43 @@ fn open(target: &Target) -> Option<Box<dyn Painter>> {
     // Three milliseconds a report; some devices claim to be faster than they are.
     let sending = Duration::from_millis(4 * u64::from(count).div_ceil(LAMPS as u64));
     let pace = Duration::from_micros(u64::from(word(&about, 19)).min(200_000)).max(Duration::from_millis(40)).max(sending * 3 / 2);
-    Some(Box::new(Array { device, reports, lamps, pace, shown: Vec::new(), whole: 0 }))
+    Some(Box::new(Array { device, reports, lamps, levels, pace, subkey, shown: Vec::new(), whole: 0, held: Instant::now() }))
 }
 
-/// Where the lamps are on the desk, from what the device tells about each; evenly spread if it
-/// does not.
-fn places(device: &HidDev, reports: &Reports, count: u16, (left, width): (f64, f64)) -> Vec<Lamp> {
+/// Where the lamps are on the desk and what they take, from what the device tells about each;
+/// evenly spread if it does not.
+fn lamps(device: &HidDev, reports: &Reports, count: u16, (left, width): (f64, f64)) -> (Vec<Lamp>, Vec<Levels>) {
     let spread = |i: u16| Lamp { x: left + width * (f64::from(i) + 0.5) / f64::from(count), y: scenes::MIDDLE };
     let mut lamps: Vec<Lamp> = (0..count).map(spread).collect();
-    if count == 1 || !device.set_feature_strict(&[reports.request, 0, 0]) {
-        return lamps;
+    let number = |lamp: &[u8]| usize::from(u16::from_le_bytes([lamp[1], lamp[2]]));
+    let request = |lamp: u16| {
+        let [low, high] = lamp.to_le_bytes();
+        device.set_feature_strict(&[reports.request, low, high])
+    };
+    let answer = || device.get_feature(reports.response).filter(|lamp| lamp.len() > 27);
+    let mut told: Vec<Option<Vec<u8>>> = vec![None; usize::from(count)];
+    // Each answer is about the lamp after the last one.
+    if request(0) {
+        for lamp in (0..count).map_while(|_| answer()) {
+            if let Some(slot) = told.get_mut(number(&lamp)) {
+                *slot = Some(lamp);
+            }
+        }
     }
-    let mut told: Vec<Option<(f64, f64)>> = vec![None; usize::from(count)];
-    for _ in 0..count {
-        let Some(lamp) = device.get_feature(reports.response) else { return lamps };
-        let index = usize::from(u16::from_le_bytes([lamp[1], lamp[2]]));
-        let Some(place) = told.get_mut(index) else { return lamps };
-        *place = Some((f64::from(word(&lamp, 3) as i32), f64::from(word(&lamp, 7) as i32)));
+    // Another program's questions can get between: the missing ones once more, by number.
+    if told.iter().any(Option::is_some) {
+        for lamp in 0..count {
+            let slot = &mut told[usize::from(lamp)];
+            if slot.is_none() && request(lamp) {
+                *slot = answer().filter(|told| number(told) == usize::from(lamp));
+            }
+        }
     }
-    let Some(told) = told.into_iter().collect::<Option<Vec<(f64, f64)>>>() else { return lamps };
+    let levels = told.iter().map(|lamp| lamp.as_deref().map_or(Levels::FULL, Levels::told)).collect();
+    let place = |lamp: Vec<u8>| (f64::from(word(&lamp, 3) as i32), f64::from(word(&lamp, 7) as i32));
+    let Some(told) = told.into_iter().map(|lamp| lamp.map(place)).collect::<Option<Vec<(f64, f64)>>>() else {
+        return (lamps, levels);
+    };
     let range = |values: &dyn Fn(&(f64, f64)) -> f64| {
         told.iter().map(values).fold((f64::MAX, f64::MIN), |(low, high), v| (low.min(v), high.max(v)))
     };
@@ -280,19 +334,18 @@ fn places(device: &HidDev, reports: &Reports, count: u16, (left, width): (f64, f
     for (lamp, place) in lamps.iter_mut().zip(&told) {
         *lamp = Lamp { x: left + width * part(place.0, x), y: 0.5 * part(place.1, y) };
     }
-    lamps
+    (lamps, levels)
 }
 
 /// Update reports for the lamps `changed`; the last one shows them all.
-fn updates(id: u8, colours: &[[u8; 3]], changed: &[u16]) -> Vec<Vec<u8>> {
+fn updates(id: u8, colours: &[[u8; 4]], changed: &[u16]) -> Vec<Vec<u8>> {
     let last = changed.len().div_ceil(LAMPS);
     let report = |(i, lamps): (usize, &[u16])| {
         let mut report = vec![0u8; UPDATE_LEN];
         (report[0], report[1], report[2]) = (id, lamps.len() as u8, u8::from(i + 1 == last));
         for (slot, &lamp) in lamps.iter().enumerate() {
             report[3 + 2 * slot..][..2].copy_from_slice(&lamp.to_le_bytes());
-            let [r, g, b] = colours[usize::from(lamp)];
-            report[19 + 4 * slot..][..4].copy_from_slice(&[r, g, b, 0xFF]);
+            report[19 + 4 * slot..][..4].copy_from_slice(&colours[usize::from(lamp)]);
         }
         report
     };
@@ -310,7 +363,14 @@ impl Painter for Array {
 
     fn paint(&mut self, colours: &[[u8; 3]], look: &Look) -> Shown {
         let level = u32::from(look.level(100));
-        let colours: Vec<[u8; 3]> = colours.iter().map(|rgb| rgb.map(|c| ((u32::from(c) * level + 50) / 100) as u8)).collect();
+        let dimmed = |rgb: &[u8; 3]| rgb.map(|c| ((u32::from(c) * level + 50) / 100) as u8);
+        let colours: Vec<[u8; 4]> = colours.iter().zip(&self.levels).map(|(rgb, levels)| levels.fit(dimmed(rgb))).collect();
+        if self.held.elapsed() > HOLD {
+            if !self.device.set_feature_strict(&[self.reports.control, 0]) {
+                return Shown::Failed;
+            }
+            (self.held, self.whole) = (Instant::now(), 0);
+        }
         // An unchanged picture comes when the light may have lost it: then it is sent whole too.
         let whole = self.whole < 3 || self.shown.len() != colours.len() || self.shown == colours;
         let changed: Vec<u16> = (0..colours.len()).filter(|&i| whole || self.shown[i] != colours[i]).map(|i| i as u16).collect();
@@ -318,6 +378,11 @@ impl Painter for Array {
         let sent = updates(self.reports.update, &colours, &changed).iter().all(|report| self.device.set_feature_strict(report));
         self.shown = colours;
         if sent { Shown::Yes } else { Shown::Failed }
+    }
+
+    /// Switched on again in Windows' settings: Windows draws on it now.
+    fn taken(&self) -> bool {
+        stored(&self.subkey).is_some_and(|now| now.enabled != 0)
     }
 
     fn leave(&mut self) {
@@ -332,7 +397,7 @@ mod tests {
     /// A device Windows drives with the accent colour, and one left to itself.
     const ACCENT: Stored = Stored { enabled: 1, effect: 0, accent: 1, color: 0xFFD4_7800, brightness: 100 };
     const OWN: Stored = Stored { enabled: 0, ..ACCENT };
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
 
     #[test]
     fn paths_name_the_settings() {
@@ -383,7 +448,7 @@ mod tests {
 
     #[test]
     fn updates_name_their_lamps() {
-        let colours: Vec<[u8; 3]> = (0..300u16).map(|i| [i as u8, 1, 2]).collect();
+        let colours: Vec<[u8; 4]> = (0..300u16).map(|i| [i as u8, 1, 2, 255]).collect();
         let one = updates(4, &colours[..1], &[0]);
         assert_eq!(
             (one.len(), one[0].len(), &one[0][..5], &one[0][19..27]),
@@ -394,6 +459,19 @@ mod tests {
         assert_eq!((two.len(), &two[0][..5], &two[1][..7]), (2, &[4, 8, 0, 0x22, 1][..], &[4, 2, 1, 0x2A, 1, 0x2B, 1][..]));
         assert_eq!(&two[1][19..27], [0x2A, 1, 2, 255, 0x2B, 1, 2, 255]);
         assert!(updates(4, &colours, &[]).is_empty());
+    }
+
+    #[test]
+    fn colours_fit_the_lamps() {
+        assert_eq!(Levels::FULL.fit([1, 128, 255]), [1, 128, 255, 255]);
+        // What many home-made arrays declare: the intensity only on or off.
+        let mut lamp = [0u8; 29];
+        lamp[23..28].copy_from_slice(&[255, 255, 255, 1, 1]);
+        assert_eq!(Levels::told(&lamp).fit([1, 128, 255]), [1, 128, 255, 1]);
+        lamp[23..28].copy_from_slice(&[7, 3, 1, 10, 1]);
+        assert_eq!(Levels::told(&lamp).fit([255, 128, 100]), [7, 2, 0, 10]);
+        lamp[23..28].copy_from_slice(&[255, 0, 0, 100, 0]);
+        assert_eq!(Levels::told(&lamp).fit([10, 0, 128]), [0, 0, 0, 50]);
     }
 
     #[test]

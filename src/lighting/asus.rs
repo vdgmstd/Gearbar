@@ -388,7 +388,7 @@ fn show(target: &Target, look: &Look, settled: bool) -> Shown {
 mod tests {
     use super::*;
 
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
 
     fn by_pid(pid: u16) -> Option<&'static Model> {
         MODELS.iter().find(|m| m.pid == pid)
@@ -451,7 +451,7 @@ mod tests {
             for effect in [Effect::Solid, Effect::Breathing, Effect::Rainbow] {
                 for (on, color, brightness) in [(true, 0, 1), (true, 0x00FF_FFFF, 100), (false, 0x00FF_FFFF, 100), (true, 0x0050_5050, 55)]
                 {
-                    sent(model.pid, &Look { on, effect, color, brightness });
+                    sent(model.pid, &Look { on, effect, color, brightness, speed: 100 });
                 }
             }
             assert_eq!(look_packet(layout, &Look::UNTOUCHED), None);

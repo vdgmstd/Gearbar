@@ -521,7 +521,7 @@ fn is_its_collection(group: Group, c: &HidColl) -> bool {
         Apex(Gen::Air) => c.iface == 3 && ffc0 && is_apex_length(c.feat_len()),
         Apex(_) => c.iface == 1 && vendor && c.usage() == 1 && is_apex_length(c.feat_len()),
     };
-    let look = |effect| Look { on: true, effect, color: 0, brightness: 100 };
+    let look = |effect| Look { on: true, effect, color: 0, brightness: 100, speed: 100 };
     place && effects(group).into_iter().flat_map(|effect| packets(group, &look(effect))).all(|packet| packet.fits(c))
 }
 
@@ -640,7 +640,7 @@ fn show(target: &Target, look: &Look, settled: bool) -> Shown {
 mod tests {
     use super::*;
 
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
     const OFF: Look = Look { on: false, ..RED };
     const RAINBOW: Look = Look { effect: Effect::Rainbow, ..RED };
     const BREATHING: Look = Look { effect: Effect::Breathing, ..RED };
@@ -777,7 +777,7 @@ mod tests {
             for effect in [Effect::Solid, Effect::Breathing, Effect::Rainbow, Effect::Device] {
                 for (on, color, brightness) in [(true, 0x00FF_FFFF, 100), (true, 0, 1), (true, 0x0012_3456, 55), (false, 0x00FF_FFFF, 100)]
                 {
-                    for packet in packets(group, &Look { on, effect, color, brightness }) {
+                    for packet in packets(group, &Look { on, effect, color, brightness, speed: 100 }) {
                         assert!(allowed(group, &packet), "{group:?} {packet:02X?}");
                     }
                 }

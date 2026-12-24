@@ -10,7 +10,7 @@
 //! Some effects GearBar draws itself (`scenes`), on lights that take single colours: they are sent
 //! picture by picture (`stage`), so they show only while GearBar runs. When it closes, one colour of
 //! theirs stays.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ mod stage;
 mod steelseries;
 mod windows;
 
-pub use scenes::set_battery;
+pub use scenes::{Clocks, Lamp, MIDDLE, place, preview, set_battery};
 
 /// The key of the row that changes every light at once.
 pub const ALL: &str = "light:*";
@@ -104,15 +104,24 @@ pub struct Look {
     pub color: u32,
     /// Percent, 1-100.
     pub brightness: u8,
+    /// How fast an effect drawn by GearBar moves, in percent of its usual speed.
+    pub speed: u8,
 }
 
 impl Look {
     /// A light not changed in GearBar yet.
-    pub const UNTOUCHED: Look = Look { on: true, effect: Effect::Device, color: 0x00FF_FFFF, brightness: 100 };
+    pub const UNTOUCHED: Look = Look { on: true, effect: Effect::Device, color: 0x00FF_FFFF, brightness: 100, speed: 100 };
+    pub const SLOWEST: u8 = 25;
+    pub const FASTEST: u8 = 200;
 
     /// Whether GearBar shows something: also "off" is its doing.
     fn shown(&self) -> bool {
         !self.on || self.effect != Effect::Device
+    }
+
+    /// What stays on the light of a drawn effect when GearBar closes.
+    fn left(&self) -> Look {
+        Look { effect: Effect::Solid, color: self.effect.still(self.color), speed: 100, ..*self }
     }
 
     pub fn rgb(&self) -> [u8; 3] {
@@ -133,7 +142,7 @@ impl Look {
 
     pub fn to_json(&self) -> Value {
         let effect = Effect::NAMES.iter().find(|(e, _)| *e == self.effect).map_or("solid", |(_, name)| *name);
-        json!({ "on": self.on, "effect": effect, "color": self.color, "brightness": self.brightness })
+        json!({ "on": self.on, "effect": effect, "color": self.color, "brightness": self.brightness, "speed": self.speed })
     }
 
     pub fn from_json(value: &Value) -> Option<Look> {
@@ -143,6 +152,7 @@ impl Look {
             effect: Effect::NAMES.iter().find(|(_, name)| *name == effect)?.0,
             color: value["color"].as_u64()? as u32 & 0x00FF_FFFF,
             brightness: value["brightness"].as_u64()?.clamp(1, 100) as u8,
+            speed: value["speed"].as_u64().map_or(100, |speed| speed.clamp(Look::SLOWEST.into(), Look::FASTEST.into()) as u8),
         })
     }
 }
@@ -166,7 +176,7 @@ pub enum Kind {
     Case,
 }
 
-/// A light as the flyout shows it.
+/// A light as the windows show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Light {
     pub key: String,
@@ -188,6 +198,8 @@ pub enum Edit {
     Power(bool),
     Brightness(u8),
     Color(u32),
+    /// Only where GearBar draws the effect.
+    Speed(u8),
     Effect(Effect),
 }
 
@@ -200,6 +212,8 @@ fn edited(light: &Light, edit: Edit) -> Look {
         Edit::Power(_) => return look,
         Edit::Brightness(level) => look.brightness = level.clamp(1, 100),
         Edit::Color(color) => look.color = color & 0x00FF_FFFF,
+        Edit::Speed(speed) if look.effect.is_drawn() => look.speed = speed.clamp(Look::SLOWEST, Look::FASTEST),
+        Edit::Speed(_) => return light.look,
         Edit::Effect(effect) if light.effects.contains(&effect) => look.effect = effect,
         Edit::Effect(_) => return light.look,
     }
@@ -254,6 +268,7 @@ pub fn all_row(lights: &[Light]) -> Option<Light> {
             effect: if same(&|look| look.effect == first.effect) { first.effect } else { Effect::Device },
             color: if same(&|look| look.color == first.color) { first.color } else { Look::UNTOUCHED.color },
             brightness: shown.iter().map(|light| light.look.brightness).max().unwrap_or(100),
+            speed: first.speed,
         },
         note: Note::None,
         own_back: true,
@@ -310,7 +325,7 @@ pub fn sample() -> Vec<Light> {
         note: Note::None,
         own_back: true,
     };
-    let look = Look { on: true, effect: Effect::Solid, color: 0x00FF_8000, brightness: 60 };
+    let look = Look { on: true, effect: Effect::Solid, color: 0x00FF_8000, brightness: 60, speed: 100 };
     vec![
         light("light:keyboard", "Razer BlackWidow V4 Pro", Kind::Device(DeviceKind::Keyboard), look, false),
         light("light:mouse", "Razer Basilisk V3 Pro", Kind::Device(DeviceKind::Mouse), look, false),
@@ -523,8 +538,12 @@ struct Worker {
     notes: BTreeMap<String, Note>,
     /// Looks still to show on a device that slept.
     waiting: Looks,
-    /// The effects drawn now, by light.
+    /// The effects drawn now, by light, and their clocks.
     streams: BTreeMap<String, Stream>,
+    clocks: Clocks,
+    /// Lights whose drawn effect the user ended in Windows' settings: it does not come back by
+    /// itself.
+    given: BTreeSet<String>,
     seq: u32,
 }
 
@@ -533,8 +552,7 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
     let (commands, receive) = mpsc::channel();
     let (send, results) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut worker =
-            Worker { chosen, targets: Vec::new(), notes: BTreeMap::new(), waiting: Looks::new(), streams: BTreeMap::new(), seq: 0 };
+        let mut worker = Worker::new(chosen);
         let mut check = false;
         loop {
             let first = if check {
@@ -600,6 +618,19 @@ pub fn start(chosen: Looks, notify: impl Fn() + Send + 'static) -> (Sender<Comma
 }
 
 impl Worker {
+    fn new(chosen: Looks) -> Worker {
+        Worker {
+            chosen,
+            targets: Vec::new(),
+            notes: BTreeMap::new(),
+            waiting: Looks::new(),
+            streams: BTreeMap::new(),
+            clocks: Clocks::default(),
+            given: BTreeSet::new(),
+            seq: 0,
+        }
+    }
+
     fn forget_unplugged(&mut self) {
         let paths = hid::interface_paths();
         self.targets.retain(|(_, target)| paths.contains(&target.coll.path));
@@ -610,7 +641,10 @@ impl Worker {
     fn end_lost_streams(&mut self) {
         let served = |key: &String, stream: &mut Stream| self.targets.iter().any(|(_, t)| t.key == *key && stream.serves(t));
         let lost: Vec<(String, Stream)> = self.streams.extract_if(.., |key, stream| !served(key, stream)).collect();
-        for (_, stream) in lost {
+        for (key, stream) in lost {
+            if stream.taken() {
+                self.given.insert(key);
+            }
             stream.stop();
         }
     }
@@ -620,13 +654,14 @@ impl Worker {
     fn resume_streams(&mut self, again: &Again) {
         for (driver, target) in &self.targets {
             let Some(look) = self.chosen.get(&target.key).filter(|look| look.on && look.effect.is_drawn()) else { continue };
-            // Something else was chosen in Windows' settings: that counts.
-            let taken = target.current.is_some_and(|now| {
-                let left_by_us = now.effect == Effect::Solid && now.color == look.effect.still(look.color);
-                !(now.effect == Effect::Device || left_by_us && !self.streams.contains_key(&target.key))
-            });
-            if taken {
+            // Something else was chosen in Windows' settings: that counts, unless it is only what the
+            // light showed before a stream just started.
+            let stream = self.streams.get(&target.key);
+            let left_by_us = stream.is_none() && target.current == Some(look.left());
+            let own = target.current.is_none_or(|now| now.on && now.effect == Effect::Device);
+            if self.given.contains(&target.key) || !own && !left_by_us && stream.is_none_or(Stream::drawing) {
                 if let Some(stream) = self.streams.remove(&target.key) {
+                    self.given.insert(target.key.clone());
                     stream.abandon();
                 }
                 continue;
@@ -640,18 +675,26 @@ impl Worker {
                 && target.effects.contains(&look.effect)
                 && let Some(open) = DRIVERS[*driver].open
             {
-                self.streams.insert(target.key.clone(), Stream::start(target, open, *look));
+                let ahead = self.clocks.ahead(&target.key, look);
+                self.streams.insert(target.key.clone(), Stream::start(target, open, *look, ahead));
             }
         }
     }
 
     /// Without GearBar nothing moves: a drawn effect leaves one colour.
     fn quit(&mut self) {
+        for stream in self.streams.values() {
+            stream.stop_soon();
+        }
         for (key, stream) in std::mem::take(&mut self.streams) {
+            let taken = stream.taken();
             stream.stop();
+            if taken {
+                continue;
+            }
             let target = self.targets.iter().find(|(_, target)| target.key == key);
             if let (Some((driver, target)), Some(look)) = (target, self.chosen.get(&key)) {
-                (DRIVERS[*driver].show)(target, &Look { effect: Effect::Solid, color: look.effect.still(look.color), ..*look }, true);
+                (DRIVERS[*driver].show)(target, &look.left(), true);
             }
         }
     }
@@ -708,6 +751,7 @@ impl Worker {
     fn put(&mut self, looks: Looks, settled: bool, run: impl Fn(&Driver, &Target) -> Shown) {
         for (key, look) in looks {
             self.chosen.insert(key.clone(), look);
+            self.given.remove(&key);
             let Some((driver, target)) = self.targets.iter_mut().find(|(_, target)| target.key == key) else {
                 self.waiting.insert(key, look);
                 continue;
@@ -715,9 +759,10 @@ impl Worker {
             let driver = &DRIVERS[*driver];
             let drawn = look.on && look.effect.is_drawn();
             let open = driver.open.filter(|_| target.effects.contains(&look.effect));
+            let ahead = if drawn { self.clocks.ahead(&key, &look) } else { 0.0 };
             let shown = match (drawn, open, self.streams.remove(&key)) {
                 (true, Some(_), Some(stream)) if stream.serves(target) => {
-                    stream.change(look);
+                    stream.change(look, ahead);
                     self.streams.insert(key.clone(), stream);
                     Shown::Yes
                 }
@@ -725,7 +770,7 @@ impl Worker {
                     if let Some(stream) = stream {
                         stream.stop();
                     }
-                    self.streams.insert(key.clone(), Stream::start(target, open, look));
+                    self.streams.insert(key.clone(), Stream::start(target, open, look, ahead));
                     Shown::Yes
                 }
                 (true, None, _) => Shown::Failed,
@@ -733,6 +778,12 @@ impl Worker {
                     // Its last picture must not come after the look.
                     if let Some(stream) = stream {
                         stream.stop();
+                        // It would stay for good on a device that cannot be told to show its own.
+                        if look.effect == Effect::Device && !target.effects.contains(&Effect::Device) {
+                            let effects = [Effect::Rainbow, Effect::Solid];
+                            let effect = effects.into_iter().find(|effect| target.effects.contains(effect)).unwrap_or(Effect::Solid);
+                            (driver.show)(target, &Look { on: true, effect, ..look }, settled);
+                        }
                     }
                     run(driver, target)
                 }
@@ -818,9 +869,9 @@ mod tests {
         assert!(edit(&mut lights, "light:mouse", Edit::Effect(Effect::Device)).is_empty());
         // Off keeps the look, and any other change switches on again.
         edit(&mut lights, "light:case", Edit::Power(false));
-        assert_eq!(lights[2].look, Look { on: false, effect: Effect::Solid, color: 0x0000_00FF, brightness: 80 });
+        assert_eq!(lights[2].look, Look { on: false, effect: Effect::Solid, color: 0x0000_00FF, brightness: 80, speed: 100 });
         edit(&mut lights, "light:case", Edit::Brightness(0));
-        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 1 });
+        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 1, speed: 100 });
     }
 
     #[test]
@@ -828,7 +879,7 @@ mod tests {
         let mut lights = sample();
         lights[2].look = Look::UNTOUCHED;
         edit(&mut lights, "light:case", Edit::Brightness(40));
-        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x00FF_FFFF, brightness: 40 });
+        assert_eq!(lights[2].look, Look { on: true, effect: Effect::Solid, color: 0x00FF_FFFF, brightness: 40, speed: 100 });
         // But switching it off and on does not.
         lights[2].look = Look::UNTOUCHED;
         edit(&mut lights, "light:case", Edit::Power(false));
@@ -861,7 +912,7 @@ mod tests {
     #[test]
     fn looks_round_trip_through_the_settings() {
         for (effect, _) in Effect::NAMES {
-            let look = Look { on: false, effect, color: 0x0012_3456, brightness: 7 };
+            let look = Look { on: false, effect, color: 0x0012_3456, brightness: 7, speed: 100 };
             assert_eq!(Look::from_json(&look.to_json()), Some(look));
         }
         assert_eq!(Look::from_json(&json!({ "on": true })), None);
@@ -870,7 +921,7 @@ mod tests {
 
     #[test]
     fn levels_and_dimmed_colours() {
-        let look = Look { on: true, effect: Effect::Solid, color: 0x0000_80FF, brightness: 50 };
+        let look = Look { on: true, effect: Effect::Solid, color: 0x0000_80FF, brightness: 50, speed: 100 };
         assert_eq!(look.rgb(), [0xFF, 0x80, 0x00]);
         assert_eq!(look.dimmed(), [0x80, 0x40, 0x00]);
         assert_eq!((look.level(255), Look { brightness: 100, ..look }.level(255), Look { brightness: 1, ..look }.level(4)), (128, 255, 1));
@@ -899,19 +950,12 @@ mod tests {
             current,
             level: None,
         };
-        Worker {
-            chosen: Looks::new(),
-            targets: vec![(0, target)],
-            notes: BTreeMap::new(),
-            waiting: Looks::new(),
-            streams: BTreeMap::new(),
-            seq: 3,
-        }
+        Worker { targets: vec![(0, target)], seq: 3, ..Worker::new(Looks::new()) }
     }
 
     #[test]
     fn found_lights_show_what_is_known() {
-        let blue = Look { on: true, effect: Effect::Solid, color: 0x00FF_0000, brightness: 30 };
+        let blue = Look { on: true, effect: Effect::Solid, color: 0x00FF_0000, brightness: 30, speed: 100 };
         assert_eq!(worker(None).found().lights[0].look, Look::UNTOUCHED);
         let mut chosen = worker(None);
         chosen.chosen.insert("light:test".into(), blue);

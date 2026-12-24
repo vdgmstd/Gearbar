@@ -7,19 +7,20 @@
 //!
 //! A colour depends only on the lamp, the time and a few facts (hour, battery), nothing is kept
 //! between two pictures: each light can be drawn on a thread of its own, at its own pace.
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use super::{Effect, Kind};
+use super::{Effect, Kind, Look};
 use crate::device::DeviceKind;
 
 /// A lamp's place on the desk: `x` from left to right (`DESK`), `y` from the back (0) to the
 /// front (0.5, a keyboard's depth).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Lamp {
+pub struct Lamp {
     pub x: f64,
     pub y: f64,
 }
@@ -27,10 +28,10 @@ pub(super) struct Lamp {
 /// The desk's width, in keyboards.
 const DESK: f64 = 1.7;
 /// Half way between back and front.
-pub(super) const MIDDLE: f64 = 0.25;
+pub const MIDDLE: f64 = 0.25;
 
 /// Where lights of this kind lie: left edge and width.
-pub(super) fn place(kind: Kind) -> (f64, f64) {
+pub fn place(kind: Kind) -> (f64, f64) {
     match kind {
         Kind::Device(DeviceKind::Keyboard) => (0.0, 1.0),
         Kind::Device(DeviceKind::Mouse) => (1.15, 0.15),
@@ -61,13 +62,59 @@ pub fn set_battery(battery: Option<(u8, bool)>) {
     BATTERY.store(value, Ordering::Relaxed);
 }
 
+/// Seconds since the first call.
+fn seconds() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// How fast a look's scene runs, 1 being the usual. The heart beats twice a turn: it is not driven
+/// as far as the others, or it would flash (`scenes_do_not_flash`).
+fn rate(look: &Look) -> f64 {
+    let percent = match look.effect {
+        Effect::Heartbeat => look.speed.min(150),
+        effect if effect.is_drawn() => look.speed,
+        _ => 100,
+    };
+    f64::from(percent) / 100.0
+}
+
+/// The clocks of the scenes, by light. A scene goes on from where it is when its speed changes, and
+/// lights of one speed share a clock, or a comet would not fly from one to the next.
+#[derive(Debug, Default)]
+pub struct Clocks(BTreeMap<String, (f64, f64)>);
+
+impl Clocks {
+    /// How far the clock of `key`, which shows `look` from now on, is ahead of the real time run at
+    /// its speed.
+    pub fn ahead(&mut self, key: &str, look: &Look) -> f64 {
+        self.at(key, rate(look), seconds())
+    }
+
+    fn at(&mut self, key: &str, rate: f64, now: f64) -> f64 {
+        let own = self.0.get(key).copied();
+        if let Some((_, ahead)) = own.filter(|(r, _)| *r == rate) {
+            return ahead;
+        }
+        let shared = self.0.values().find(|(r, _)| *r == rate).map(|(_, ahead)| *ahead);
+        let ahead = shared.or(own.map(|(r, ahead)| ahead + now * (r - rate))).unwrap_or(0.0);
+        self.0.insert(key.into(), (rate, ahead));
+        ahead
+    }
+
+    /// Forgets the lights not in `keys`, whose speeds nobody shares any more.
+    pub fn keep(&mut self, keys: impl Fn(&str) -> bool) {
+        self.0.retain(|key, _| keys(key));
+    }
+}
+
 impl Moment {
-    pub fn now() -> Moment {
-        static START: OnceLock<Instant> = OnceLock::new();
+    /// Now, for a look whose clock is `ahead` (`Clocks`).
+    pub fn now(look: &Look, ahead: f64) -> Moment {
         let clock = unsafe { GetLocalTime() };
         let battery = BATTERY.load(Ordering::Relaxed);
         Moment {
-            time: START.get_or_init(Instant::now).elapsed().as_secs_f64(),
+            time: seconds() * rate(look) + ahead,
             hour: f64::from(clock.wHour) + f64::from(clock.wMinute) / 60.0 + f64::from(clock.wSecond) / 3600.0,
             battery: (battery & KNOWN != 0).then_some(((battery & 0x7F) as u8, battery & CHARGING != 0)),
         }
@@ -147,13 +194,18 @@ fn wave(lamp: Lamp, time: f64) -> Rgb {
     hue(lamp.x / DESK + lamp.y * 0.15 - time * 0.16)
 }
 
+/// A light with so few lamps is never left dark for long.
+const FEW: usize = 3;
+
 /// Curtains of green, turquoise and violet over a night sky.
-fn aurora(lamp: Lamp, time: f64) -> Rgb {
+fn aurora(lamp: Lamp, count: usize, time: f64) -> Rgb {
     let sway = 0.35 * (lamp.y * 5.0 + time * 0.31).sin();
     let curtain = noise(lamp.x * 3.1 + sway, lamp.y * 1.3 + 7.0, time * 0.22);
     let colour = noise(lamp.x * 1.4 + 31.0, lamp.y * 0.8, time * 0.09);
+    // Between two curtains a light of one lamp would look switched off.
+    let night = if count <= FEW { 0.3 } else { 0.06 };
     let tint = along(&[(0.25, [0.0, 1.0, 0.35]), (0.5, [0.0, 0.75, 0.75]), (0.75, [0.55, 0.05, 1.0])], colour);
-    sum([0.0, 0.015, 0.05], scaled(tint, 0.06 + 0.94 * smooth(0.34, 0.72, curtain)))
+    sum([0.0, 0.015, 0.05], scaled(tint, night + (1.0 - night) * smooth(0.34, 0.72, curtain)))
 }
 
 /// Embers at the front, tongues of flame towards the back.
@@ -199,7 +251,13 @@ fn storm(lamp: Lamp, time: f64) -> Rgb {
 
 /// Single lamps glow up and fade, each in its own time. A light with few lamps has more at once.
 fn fireflies(lamp: Lamp, index: usize, count: usize, time: f64) -> Rgb {
-    let share = if count > 40 { 0.16 } else { 0.5 };
+    let share = if count <= FEW {
+        1.0
+    } else if count <= 40 {
+        0.5
+    } else {
+        0.16
+    };
     let index = index as i64 + (lamp.x * 1000.0) as i64 * 1000;
     let period = 3.0 + 4.0 * chance(index, 3, 0);
     let turn = time / period + chance(index, 4, 0);
@@ -242,7 +300,7 @@ fn heartbeat(lamp: Lamp, colour: Rgb, time: f64) -> Rgb {
 }
 
 /// The sky at this hour: night with stars, dawn, a blue day with clouds, sunset.
-fn sky(lamp: Lamp, index: usize, now: &Moment) -> Rgb {
+fn sky(lamp: Lamp, (index, count): (usize, usize), now: &Moment) -> Rgb {
     const NIGHT: (Rgb, Rgb) = ([0.004, 0.006, 0.06], [0.01, 0.02, 0.12]);
     // Hour, the sky above, the horizon.
     const DAY: [(f64, Rgb, Rgb); 10] = [
@@ -264,6 +322,10 @@ fn sky(lamp: Lamp, index: usize, now: &Moment) -> Rgb {
     let cloud = smooth(0.55, 0.85, noise(lamp.x * 2.2 - now.time * 0.05, lamp.y * 3.0, now.time * 0.03));
     let air = mix(air, [0.9, 0.95, 1.0], 0.55 * day * cloud);
     let night = 1.0 - smooth(4.5, 6.0, now.hour) * (1.0 - smooth(20.5, 22.0, now.hour));
+    if count <= FEW {
+        // No room for stars: moonlight.
+        return sum(air, scaled([0.03, 0.06, 0.22], night));
+    }
     let index = index as i64;
     if chance(index, 8, 0) > 0.14 {
         return air;
@@ -297,18 +359,41 @@ pub(super) fn paint(effect: Effect, lamp: Lamp, (index, count): (usize, usize), 
     let colour = colour.map(|c| f64::from(c) / 255.0);
     let rgb = match effect {
         Effect::Wave => wave(lamp, now.time),
-        Effect::Aurora => aurora(lamp, now.time),
+        Effect::Aurora => aurora(lamp, count, now.time),
         Effect::Campfire => campfire(lamp, now.time),
         Effect::Ocean => ocean(lamp, now.time),
         Effect::Storm => storm(lamp, now.time),
         Effect::Fireflies => fireflies(lamp, index, count, now.time),
         Effect::Comet => comet(lamp, colour, now.time),
         Effect::Heartbeat => heartbeat(lamp, colour, now.time),
-        Effect::Sky => sky(lamp, index, now),
+        Effect::Sky => sky(lamp, (index, count), now),
         Effect::Battery => battery(lamp, now),
         Effect::Solid | Effect::Breathing | Effect::Rainbow | Effect::Device => colour,
     };
     rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// What `lamps` of a light show now, for a picture of it on the screen (0x00BBGGRR). Effects the
+/// device draws itself are imitated.
+pub fn preview(look: &Look, ahead: f64, lamps: &[Lamp]) -> Vec<u32> {
+    let now = Moment::now(look, ahead);
+    // A lamp at a tenth of its power still looks bright, a colour on the screen does not.
+    let level = if look.on { 0.3 + 0.7 * f64::from(look.brightness) / 100.0 } else { 0.0 };
+    let part = match look.effect {
+        Effect::Breathing => level * (0.52 - 0.48 * (now.time * 1.6).cos()),
+        _ => level,
+    };
+    let shown = |(i, lamp): (usize, &Lamp)| {
+        let rgb = match look.effect {
+            Effect::Rainbow => hue(now.time / 8.0).map(|c| (c * 255.0) as u8),
+            // Nobody knows what its own lighting looks like.
+            Effect::Device => [0x58; 3],
+            effect => paint(effect, *lamp, (i, lamps.len()), look.rgb(), &now),
+        };
+        let [r, g, b] = rgb.map(|c| (f64::from(c) * part).round() as u32);
+        r | g << 8 | b << 16
+    };
+    lamps.iter().enumerate().map(shown).collect()
 }
 
 impl Effect {
@@ -318,21 +403,21 @@ impl Effect {
     }
 
     pub fn is_scene(self) -> bool {
-        self.preview().is_some()
+        self.colour().is_some()
     }
 
-    /// A scene's colours in short, 0x00BBGGRR.
-    pub fn preview(self) -> Option<[u32; 3]> {
+    /// The colour a scene is known by, 0x00BBGGRR.
+    fn colour(self) -> Option<u32> {
         Some(match self {
-            Effect::Aurora => [0x0059_FF00, 0x00BF_BF00, 0x00FF_208C],
-            Effect::Campfire => [0x0000_10A0, 0x0000_48FF, 0x0014_A0FF],
-            Effect::Ocean => [0x0070_1400, 0x00B0_6000, 0x00B0_D020],
-            Effect::Storm => [0x0050_2828, 0x00FF_D8C8, 0x0050_2828],
-            Effect::Fireflies => [0x0020_4010, 0x0010_FFA0, 0x0020_4010],
-            Effect::Comet => [0x0040_1800, 0x00FF_9020, 0x00FF_FFFF],
-            Effect::Heartbeat => [0x0010_1040, 0x0040_20FF, 0x0010_1040],
-            Effect::Sky => [0x0080_2848, 0x0028_60FF, 0x00FF_A040],
-            Effect::Battery => [0x0000_10FF, 0x0000_A0FF, 0x0040_E020],
+            Effect::Aurora => 0x00BF_BF00,
+            Effect::Campfire => 0x0000_48FF,
+            Effect::Ocean => 0x00B0_6000,
+            Effect::Storm => 0x00FF_D8C8,
+            Effect::Fireflies => 0x0010_FFA0,
+            Effect::Comet => 0x00FF_9020,
+            Effect::Heartbeat => 0x0040_20FF,
+            Effect::Sky => 0x0028_60FF,
+            Effect::Battery => 0x0000_A0FF,
             _ => return None,
         })
     }
@@ -342,7 +427,7 @@ impl Effect {
         match self {
             Effect::Wave => 0x00FF_8000,
             _ if self.has_color() => colour,
-            _ => self.preview().map_or(colour, |preview| preview[1]),
+            _ => self.colour().unwrap_or(colour),
         }
     }
 }
@@ -391,18 +476,23 @@ mod tests {
                 let brightest = pictures.iter().flatten().map(|&c| light(c)).fold(0.0, f64::max);
                 assert!(brightest > 0.25, "{effect:?} with {} lamps: {brightest}", lamps.len());
                 assert!(pictures.windows(20).any(|w| w[0] != w[19]), "{effect:?} stands still");
+                // The night between two comets and strokes of lightning is part of them.
+                let dark = |picture: &Vec<[u8; 3]>| picture.iter().all(|&c| light(c) < 0.05);
+                let longest = pictures.split(|picture| !dark(picture)).map(<[_]>::len).max().unwrap_or(0);
+                assert!(longest < 160 || effect == Effect::Storm, "{effect:?} with {} lamps: {longest}", lamps.len());
             }
         }
     }
 
-    /// No scene flashes: nowhere more than three times in a second (WCAG 2.3.1).
+    /// No scene flashes, however fast: nowhere more than three times in a second (WCAG 2.3.1).
     #[test]
     fn scenes_do_not_flash() {
         for effect in DRAWN {
-            for lamps in desk() {
+            let fast = rate(&Look { effect, speed: Look::FASTEST, ..Look::UNTOUCHED });
+            for (lamps, rate) in desk().into_iter().flat_map(|lamps| [(lamps.clone(), 1.0), (lamps, fast)]) {
                 let levels: Vec<f64> = (0..60_000)
                     .map(|i| {
-                        let picture = picture(effect, &lamps[..lamps.len().min(24)], &at(f64::from(i) * 0.02));
+                        let picture = picture(effect, &lamps[..lamps.len().min(24)], &at(f64::from(i) * 0.02 * rate));
                         picture.iter().map(|&c| light(c)).sum::<f64>() / picture.len() as f64
                     })
                     .collect();
@@ -462,9 +552,41 @@ mod tests {
         assert!((48..=54).contains(&lit(50)), "{}", lit(50));
         assert!(lit(0) >= 3 && lit(100) == 100);
         set_battery(Some((42, true)));
-        assert_eq!(Moment::now().battery, Some((42, true)));
+        assert_eq!(Moment::now(&Look::UNTOUCHED, 0.0).battery, Some((42, true)));
         set_battery(None);
-        assert_eq!(Moment::now().battery, None);
+        assert_eq!(Moment::now(&Look::UNTOUCHED, 0.0).battery, None);
+    }
+
+    /// Another speed never makes a scene jump, and lights of one speed run together.
+    #[test]
+    fn clocks_go_on_and_are_shared() {
+        let mut clocks = Clocks::default();
+        assert_eq!((clocks.at("keyboard", 1.0, 50.0), clocks.at("mouse", 1.0, 60.0)), (0.0, 0.0));
+        let mut before = 100.0;
+        for (step, rate) in [1.1, 1.3, 2.0, 0.25].into_iter().enumerate() {
+            let now = 100.0 + step as f64;
+            let ahead = clocks.at("keyboard", rate, now);
+            assert!((now * rate + ahead - before).abs() < 1e-9, "goes on");
+            before = (now + 1.0) * rate + ahead;
+        }
+        // Back at the speed of the mouse, the keyboard joins it.
+        assert_eq!(clocks.at("keyboard", 1.0, 150.0), 0.0);
+        assert_eq!(clocks.at("case", 1.0, 200.0), clocks.at("mouse", 1.0, 200.0));
+        let both = [clocks.at("keyboard", 1.5, 300.0), clocks.at("mouse", 1.5, 300.0)];
+        assert_eq!(both[0], both[1]);
+        clocks.keep(|key| key == "mouse");
+        assert_eq!(clocks.0.len(), 1);
+    }
+
+    #[test]
+    fn a_preview_shows_the_look() {
+        let lamps = [Lamp { x: 0.1, y: 0.1 }, Lamp { x: 0.9, y: 0.1 }];
+        let red = Look { effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, ..Look::UNTOUCHED };
+        assert_eq!(preview(&red, 0.0, &lamps), [0xFF, 0xFF]);
+        assert_eq!(preview(&Look { on: false, ..red }, 0.0, &lamps), [0, 0]);
+        assert!((1..0xFF).contains(&preview(&Look { brightness: 1, ..red }, 0.0, &lamps)[0]));
+        let wave = preview(&Look { effect: Effect::Wave, ..red }, 0.0, &lamps);
+        assert_ne!(wave[0], wave[1]);
     }
 
     #[test]

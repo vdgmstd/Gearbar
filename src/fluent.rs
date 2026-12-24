@@ -332,6 +332,22 @@ pub fn rgb(color: [u8; 3]) -> u32 {
     u32::from(color[0]) | (u32::from(color[1]) << 8) | (u32::from(color[2]) << 16)
 }
 
+/// A colour made for a window's background, moved by as much as `surface` differs from it (a
+/// button on a hovered row: a step lighter, like the row).
+pub fn on_surface(color: u32, surface: u32) -> u32 {
+    let base = crate::theme::get().bg;
+    let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as i32;
+    let mix = |shift: u32| ((ch(color, shift) + ch(surface, shift) - ch(base, shift)).clamp(0, 255) as u32) << shift;
+    mix(0) | mix(8) | mix(16)
+}
+
+/// `a` moved `t` of the way to `b` (0x00BBGGRR colours).
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as f32;
+    let mix = |shift: u32| ((ch(a, shift) + (ch(b, shift) - ch(a, shift)) * t).round() as u32) << shift;
+    mix(0) | mix(8) | mix(16)
+}
+
 /// WinUI ToggleSwitch (40×20 at 100 %): accent pill with a knob on the right when on, outlined
 /// pill with a smaller knob on the left when off. `scale` maps logical pixels to device pixels.
 pub fn draw_toggle(hdc: HDC, right: i32, center_y: i32, on: bool, hovered: bool, scale: impl Fn(i32) -> i32) {

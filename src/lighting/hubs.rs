@@ -347,7 +347,7 @@ fn show(target: &Target, look: &Look, settled: bool) -> Shown {
 mod tests {
     use super::*;
 
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
     const OFF: Look = Look { on: false, ..RED };
     const FAMILIES: [Family; 5] = [Family::Channels(6), Family::SmartDevice, Family::Kraken, Family::Gen2, Family::Gen1];
 
@@ -417,7 +417,7 @@ mod tests {
             for effect in [Effect::Solid, Effect::Breathing, Effect::Rainbow, Effect::Device] {
                 for (on, color, brightness) in [(true, 0, 1), (true, 0x00FF_FFFF, 100), (true, 0x004D_B0B1, 50), (false, 0x00FF_FFFF, 100)]
                 {
-                    let list = packets(family, &[1, 2, 4, 8, 16, 32], &Look { on, effect, color, brightness });
+                    let list = packets(family, &[1, 2, 4, 8, 16, 32], &Look { on, effect, color, brightness, speed: 100 });
                     // The device's own lighting writes nothing, but it can be switched off.
                     assert_eq!(list.is_empty(), on && effect == Effect::Device);
                     let longest = if matches!(family, Family::Gen1 | Family::Gen2) { 65 } else { 64 };

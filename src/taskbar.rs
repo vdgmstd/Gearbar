@@ -241,7 +241,12 @@ fn hold_online(observed: &mut Vec<DeviceStatus>, previous: &[DeviceStatus], plug
 /// presentation fills the screen.
 fn is_quiet() -> bool {
     use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME, SHQueryUserNotificationState};
-    if flyout::is_open() || crate::settings_window::is_open() || chart::is_open() || DRAG.with(|drag| drag.borrow().is_some()) {
+    if flyout::is_open()
+        || crate::settings_window::is_open()
+        || crate::lighting_window::is_open()
+        || chart::is_open()
+        || DRAG.with(|drag| drag.borrow().is_some())
+    {
         return false;
     }
     matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_ACCEPTS_NOTIFICATIONS | QUNS_QUIET_TIME))
@@ -1186,7 +1191,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 }
                 sync_taskbars(&readings, changed);
                 if let Some(lights) = lights {
-                    flyout::set_lights(&lights);
+                    show_lights(&lights);
                 }
                 if changed {
                     refresh_flyout();
@@ -1285,6 +1290,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_NCHITTEST if window != CONTROLLER.get() => LRESULT(HTCLIENT as isize),
             WM_MOUSEACTIVATE if window != CONTROLLER.get() => LRESULT(MA_NOACTIVATE as isize),
+            // The session ends, and with it GearBar: there is no WM_DESTROY.
+            WM_ENDSESSION if window == CONTROLLER.get() && wparam.0 != 0 => {
+                stop_lights();
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 if crate::hover_card::shown_for(window) {
                     crate::hover_card::hide();
@@ -1292,13 +1302,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 if CONTROLLER.get() == window {
                     remove_tray_icon(window);
                     close_notice(window);
-                    STATE.with(|state| {
-                        if let Ok(mut state) = state.try_borrow_mut()
-                            && let Some(state) = state.as_mut()
-                        {
-                            state.stop_lights();
-                        }
-                    });
+                    stop_lights();
                     for view in VIEWS.with(|views| std::mem::take(&mut *views.borrow_mut())) {
                         view.destroy();
                     }
@@ -1774,6 +1778,23 @@ fn follow_transparency(window: HWND) {
     }
 }
 
+/// Has the light effects GearBar draws end in good order (see `State::stop_lights`).
+fn stop_lights() {
+    STATE.with(|state| {
+        if let Ok(mut state) = state.try_borrow_mut()
+            && let Some(state) = state.as_mut()
+        {
+            state.stop_lights();
+        }
+    });
+}
+
+/// Hands the lights to the windows that show them.
+fn show_lights(lights: &[lighting::Light]) {
+    flyout::set_lights(lights);
+    crate::lighting_window::set_lights(lights);
+}
+
 fn refresh_flyout() {
     let (readings, hidden, low) = STATE.with(|state| {
         let state = state.borrow();
@@ -1782,6 +1803,7 @@ fn refresh_flyout() {
     });
     flyout::refresh_if_open(&readings, &hidden, low, flyout_settings_state());
     crate::settings_window::refresh_if_open(flyout_settings_state());
+    crate::lighting_window::refresh_if_open();
 }
 
 fn open_flyout_at(anchor: POINT) {
@@ -1801,7 +1823,7 @@ fn open_flyout_at_with_side(anchor: POINT, cascade_open_right: Option<bool>) {
         state.scan_lights(Again::No);
         state.lights.clone()
     });
-    flyout::set_lights(&lights);
+    show_lights(&lights);
     let mut settings = flyout_settings_state();
     if let Some(open_right) = cascade_open_right {
         settings.cascade_open_right = open_right;
@@ -1871,6 +1893,7 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
         flyout::Action::SetLowBattery(value) => (19, value as isize),
         flyout::Action::SetKeepLast(value) => (21, value as isize),
         flyout::Action::OpenSettings => (20, 0),
+        flyout::Action::ToggleLighting => (34, 0),
         flyout::Action::SetOfflineOpen(open) => (23, open as isize),
         flyout::Action::SetLightsOpen(open) => (33, open as isize),
         flyout::Action::SetExpanded { key, open } => {
@@ -1920,7 +1943,12 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
         27 => {
             let (looks, settled) = FLYOUT_LIGHTS.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
             if !looks.is_empty() {
-                STATE.with(|state| state.borrow_mut().as_mut().unwrap().set_lights(looks, settled));
+                show_lights(&STATE.with(|state| {
+                    let mut state = state.borrow_mut();
+                    let state = state.as_mut().unwrap();
+                    state.set_lights(looks, settled);
+                    state.lights.clone()
+                }));
             }
         }
         2 => {
@@ -2034,6 +2062,21 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
         20 => {
             flyout::close();
             crate::settings_window::open(flyout_settings_state());
+        }
+        34 => {
+            if crate::lighting_window::is_open() {
+                crate::lighting_window::close();
+                refresh_flyout();
+            } else {
+                flyout::close();
+                let lights = STATE.with(|state| {
+                    let mut state = state.borrow_mut();
+                    let state = state.as_mut().unwrap();
+                    state.scan_lights(Again::No);
+                    state.lights.clone()
+                });
+                crate::lighting_window::open(&lights);
+            }
         }
         16 => {
             STATE.with(|state| {
@@ -2888,7 +2931,7 @@ fn restore_backup(window: HWND, backup: &Backup) {
         restore_pointer(pointer);
     }
     flyout::on_theme_changed();
-    flyout::set_lights(&lights);
+    show_lights(&lights);
     refresh_flyout();
     // Its history is read when it paints.
     chart::refresh_names(&all);

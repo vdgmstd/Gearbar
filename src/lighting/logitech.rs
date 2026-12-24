@@ -420,7 +420,7 @@ mod tests {
     use super::*;
     use crate::drivers::logitech::{self, message};
 
-    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100 };
+    const RED: Look = Look { on: true, effect: Effect::Solid, color: 0x0000_00FF, brightness: 100, speed: 100 };
     const ZONE: Zone = Zone { zone: 0, solid: 1, breathing: 3, rainbow: 2 };
 
     /// A device with feature 0x8070 on index 7: every zone has off, one colour, cycle and breathing.
@@ -522,7 +522,7 @@ mod tests {
             for effect in [Effect::Solid, Effect::Breathing, Effect::Rainbow, Effect::Device] {
                 for (color, on) in [(0, true), (0x00FF_FFFF, true), (0x00FF_FFFF, false)] {
                     let zone = Zone { zone, solid: 0xFE, breathing: 0xFE, rainbow: 0xFE };
-                    assert!(call(3, &effect_params(&zone, &Look { on, effect, color, brightness: 100 })));
+                    assert!(call(3, &effect_params(&zone, &Look { on, effect, color, brightness: 100, speed: 100 })));
                 }
             }
         }
