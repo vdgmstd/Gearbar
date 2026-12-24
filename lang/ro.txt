@@ -426,3 +426,4 @@ Rainbow = Curcubeu
 Device default = Implicit dispozitiv
 Turn on = Pornește
 Another program changed it = Modificat de alt program
+Could not install the update:\n{error} = Actualizarea nu a putut fi instalată:\n{error}

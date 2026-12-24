@@ -422,3 +422,4 @@ Rainbow = Regenbogen
 Device default = Gerätestandard
 Turn on = Einschalten
 Another program changed it = Von anderem Programm geändert
+Could not install the update:\n{error} = Das Update konnte nicht installiert werden:\n{error}

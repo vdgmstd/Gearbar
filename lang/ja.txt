@@ -422,3 +422,4 @@ Rainbow = レインボー
 Device default = デバイスの既定
 Turn on = オンにする
 Another program changed it = 別のプログラムが変更しました
+Could not install the update:\n{error} = 更新プログラムをインストールできませんでした:\n{error}

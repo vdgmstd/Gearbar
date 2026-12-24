@@ -422,3 +422,4 @@ Rainbow = Arcobaleno
 Device default = Predefinito
 Turn on = Accendi
 Another program changed it = Modificato da un altro programma
+Could not install the update:\n{error} = Impossibile installare l’aggiornamento:\n{error}

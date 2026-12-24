@@ -62,6 +62,7 @@ without vendor apps running in the background.
 | ✏️ **Make it yours** | Rename devices, pick icons, hide devices from the taskbar, drag to reorder, join two connections of one device. |
 | 🧩 **About 100 native drivers** | HID, Bluetooth LE and XInput readers for Logitech, Razer, SteelSeries, HyperX, Corsair, ASUS ROG, Sony, AirPods, Keychron and many more, plus a generic fallback. |
 | ➕ **Add wireless device** | A guided setup that learns the battery report of a device GearBar does not know yet. |
+| 🔄 **Automatic updates** | New releases are downloaded from GitHub, checked and installed while nothing is in the way. Can be switched to asking first, or off. |
 | 🌍 **22 languages** | Follows the Windows display language; your own translations can be dropped in. |
 | 🪶 **Lightweight** | A single ~2.5 MB executable written in Rust. No runtime, no services, no telemetry. |
 
@@ -135,7 +136,7 @@ it again after a restart, after sleep and when a device comes back; lights you n
 | **Appearance** | Light / dark mode · language (*Automatic* follows Windows) |
 | **Notifications** | Low-battery threshold: 5 / 10 / 15 / 20 / 25 % |
 | **Bluetooth** | *Fix Bluetooth sound quality* |
-| **System** | Start with Windows · *Copy device report* · exit |
+| **System** | Start with Windows · updates (check by itself, install by itself, check now) · *Copy device report* · exit |
 
 <br clear="right">
 
@@ -236,6 +237,15 @@ constant streaming, write to permanent memory, need a kernel driver or are not c
 > Some models are implemented from public protocol documentation and still wait for a confirmation on real
 > hardware. If your device works (or not), please open an issue with *Copy device report*: it helps a lot.
 
+### Updates
+
+GearBar looks for a new [release](https://github.com/vdgmstd/Gearbar/releases) shortly after it starts and then every
+six hours. It downloads the file over HTTPS, compares it with the release's `SHA256.txt` and installs it once no
+GearBar window is open and no game, film or presentation fills the screen; settings are kept. The portable
+`GearBar.exe` replaces itself in its folder. Both steps can be switched off in *Settings → System*.
+
+Versions up to 1.4.7 do not update themselves: install the next one by hand once.
+
 ## Troubleshooting
 
 | Problem | What to try |
@@ -249,9 +259,9 @@ constant streaming, write to permanent memory, need a kernel driver or are not c
 
 ## Privacy
 
-GearBar works offline. It does not collect telemetry, does not need an account and sends nothing anywhere.
-The only network connections are to local vendor services on `127.0.0.1` (Logitech G HUB, SteelSeries GG),
-when they are installed.
+GearBar does not collect telemetry and does not need an account. It connects to GitHub to look for updates and to
+download them (switch it off in *Settings → System*), and to local vendor services on `127.0.0.1` (Logitech G HUB,
+SteelSeries GG) when they are installed. Nothing about you or your devices is sent.
 
 ---
 

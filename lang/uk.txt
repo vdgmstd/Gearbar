@@ -422,3 +422,4 @@ Rainbow = Веселка
 Device default = Як у пристрою
 Turn on = Увімкнути
 Another program changed it = Змінено іншою програмою
+Could not install the update:\n{error} = Не вдалося встановити оновлення:\n{error}

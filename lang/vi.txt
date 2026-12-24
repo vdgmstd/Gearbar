@@ -422,3 +422,4 @@ Rainbow = Cầu vồng
 Device default = Mặc định của thiết bị
 Turn on = Bật
 Another program changed it = Chương trình khác đã thay đổi
+Could not install the update:\n{error} = Không thể cài đặt bản cập nhật:\n{error}

@@ -160,6 +160,10 @@ pub enum Action {
         looks: Looks,
         settled: bool,
     },
+    /// Settings window → look for updates by itself on / off.
+    ToggleUpdateCheck,
+    /// Settings window → install updates by itself on / off.
+    ToggleUpdateInstall,
     /// Manual update check, or install when a release is already queued.
     CheckUpdates,
     Exit,
@@ -202,6 +206,8 @@ pub struct SettingsState {
     pub expanded: BTreeSet<String>,
     /// "Fix Bluetooth sound quality" is on.
     pub bt_sound_fix: bool,
+    pub update_check: bool,
+    pub update_install: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1212,7 +1218,7 @@ fn settings_rows(view: &View) -> Vec<SettingsRow> {
     let settings = &view.settings;
     let low_label = format!("{}: {}%", tr("Low Battery Notification"), view.low_battery);
     let update_label = if settings.update_ready { tr("Install update") } else { tr("Check for updates...") };
-    let mut rows = vec![
+    vec![
         (SettingsItem::ShowWidgetOn, tr("Show widget on"), false, true, false, true, false),
         (SettingsItem::ToggleWidget, tr("Show on the taskbar"), settings.widget, false, true, true, false),
         (SettingsItem::ToggleStartup, tr("Start with Windows"), settings.startup, false, true, true, false),
@@ -1223,11 +1229,7 @@ fn settings_rows(view: &View) -> Vec<SettingsRow> {
         (SettingsItem::ShowLanguage, tr("Language"), false, true, false, true, false),
         (SettingsItem::CheckUpdates, update_label, false, false, false, !settings.busy, false),
         (SettingsItem::Exit, tr("Exit"), false, false, false, true, false),
-    ];
-    if !crate::updater::ENABLED {
-        rows.retain(|row| row.0 != SettingsItem::CheckUpdates);
-    }
-    rows
+    ]
 }
 
 /// TextOut y for a label in a settings / menu row starting at `row_top` (font already selected).
@@ -6465,6 +6467,8 @@ mod tests {
                 offline_open: false,
                 expanded: Default::default(),
                 bt_sound_fix: true,
+                update_check: true,
+                update_install: true,
             },
         }
     }

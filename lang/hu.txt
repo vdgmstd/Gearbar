@@ -422,3 +422,4 @@ Rainbow = Szivárvány
 Device default = Eszköz alapértelmezése
 Turn on = Bekapcsolás
 Another program changed it = Másik program módosította
+Could not install the update:\n{error} = A frissítés telepítése nem sikerült:\n{error}

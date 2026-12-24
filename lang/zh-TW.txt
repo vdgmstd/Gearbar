@@ -422,3 +422,4 @@ Rainbow = 彩虹
 Device default = 裝置預設
 Turn on = 開啟
 Another program changed it = 已被其他程式變更
+Could not install the update:\n{error} = 無法安裝更新：\n{error}

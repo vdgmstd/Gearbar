@@ -422,3 +422,4 @@ Rainbow = Regenboog
 Device default = Apparaatstandaard
 Turn on = Inschakelen
 Another program changed it = Gewijzigd door ander programma
+Could not install the update:\n{error} = De update kon niet worden geïnstalleerd:\n{error}

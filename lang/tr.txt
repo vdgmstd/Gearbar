@@ -422,3 +422,4 @@ Rainbow = Gökkuşağı
 Device default = Cihaz varsayılanı
 Turn on = Aç
 Another program changed it = Başka bir program değiştirdi
+Could not install the update:\n{error} = Güncelleme yüklenemedi:\n{error}

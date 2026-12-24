@@ -422,3 +422,4 @@ Rainbow = Arcoíris
 Device default = Predeterminado
 Turn on = Encender
 Another program changed it = Otro programa lo ha cambiado
+Could not install the update:\n{error} = No se pudo instalar la actualización:\n{error}

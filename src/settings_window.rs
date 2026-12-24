@@ -197,9 +197,19 @@ fn groups(state: &SettingsState) -> Vec<Group> {
             hint: None,
         },
     ];
-    if !crate::updater::ENABLED {
-        system.remove(1);
+    let mut updates = vec![Row {
+        label: tr("Automatically check for updates"),
+        control: Control::Toggle(state.update_check, Action::ToggleUpdateCheck),
+        hint: None,
+    }];
+    if state.update_check {
+        updates.push(Row {
+            label: tr("Install updates silently"),
+            control: Control::Toggle(state.update_install, Action::ToggleUpdateInstall),
+            hint: None,
+        });
     }
+    system.splice(1..1, updates);
 
     vec![
         Group { glyph: GLYPH_TASKBAR, title: tr("Taskbar"), rows: taskbar },
@@ -896,6 +906,8 @@ mod tests {
             offline_open: false,
             expanded: Default::default(),
             bt_sound_fix: true,
+            update_check: true,
+            update_install: true,
         };
         let height = s(CAPTION) + content_height(&state);
         for light in [false, true] {

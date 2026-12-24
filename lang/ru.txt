@@ -422,3 +422,4 @@ Rainbow = Радуга
 Device default = Как у устройства
 Turn on = Включить
 Another program changed it = Изменено другой программой
+Could not install the update:\n{error} = Не удалось установить обновление:\n{error}

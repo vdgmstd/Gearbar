@@ -213,6 +213,16 @@ fn hold_online(observed: &mut Vec<DeviceStatus>, previous: &[DeviceStatus], plug
     }
 }
 
+/// Whether a restart would disturb nobody: no window of GearBar is open, and no game, film or
+/// presentation fills the screen.
+fn is_quiet() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME, SHQueryUserNotificationState};
+    if flyout::is_open() || crate::settings_window::is_open() || chart::is_open() || DRAG.with(|drag| drag.borrow().is_some()) {
+        return false;
+    }
+    matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_ACCEPTS_NOTIFICATIONS | QUNS_QUIET_TIME))
+}
+
 /// Wakes the controller as soon as a background read has a result.
 fn notify_read_done(controller: isize) {
     unsafe {
@@ -223,7 +233,8 @@ fn notify_read_done(controller: isize) {
 enum Job {
     Report(String),
     Update(Result<Option<updater::Release>, String>, bool),
-    Install(Result<(), String>),
+    /// With whether the user asked for it.
+    Install(Result<bool, String>, bool),
 }
 
 struct Drag {
@@ -734,11 +745,27 @@ impl State {
     }
 
     fn check_updates(&mut self, manual: bool) {
-        if !updater::ENABLED || self.demo || self.job.is_some() {
+        if self.demo || self.job.is_some() {
             return;
         }
         self.next_update = Instant::now() + Duration::from_secs(6 * 60 * 60);
         self.do_job(move || Job::Update(updater::check(), manual));
+    }
+
+    /// Whether the release found is to be installed without asking.
+    fn wants_update(&self) -> bool {
+        let preferences = &self.preferences;
+        let install = preferences.update_check && preferences.update_install && !self.demo && self.job.is_none();
+        install && self.update.as_ref().is_some_and(|release| release.version != preferences.update_tried)
+    }
+
+    fn install_update(&mut self, manual: bool) {
+        let Some(release) = self.update.take() else { return };
+        if !manual {
+            self.preferences.update_tried = release.version.clone();
+            self.preferences.save();
+        }
+        self.do_job(move || Job::Install(updater::install(&release), manual));
     }
 
     fn finished_job(&mut self) -> Option<Job> {
@@ -790,8 +817,20 @@ impl State {
 
 pub fn run(demo: bool, exit: bool, updated: bool) {
     unsafe {
-        let Ok(mutex) = CreateMutexW(None, true, w!("Local\\GearBarMonitor")) else { return };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let Ok(mut mutex) = CreateMutexW(None, true, w!("Local\\GearBarMonitor")) else { return };
+        let mut taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        // After an update the old program may need a moment to end.
+        for _ in 0..100 {
+            if !taken || !updated {
+                break;
+            }
+            let _ = CloseHandle(mutex);
+            std::thread::sleep(Duration::from_millis(100));
+            let Ok(again) = CreateMutexW(None, true, w!("Local\\GearBarMonitor")) else { return };
+            mutex = again;
+            taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        }
+        if taken {
             if let Ok(window) = FindWindowW(CLASS, None) {
                 let _ = PostMessageW(Some(window), if exit { WM_CLOSE } else { WM_OPEN_MENU }, WPARAM(0), LPARAM(0));
             }
@@ -916,6 +955,12 @@ unsafe fn run_window(demo: bool, updated: bool) {
         });
         SetTimer(Some(window), 1, 1000, None);
         SendMessageW(window, WM_TIMER, Some(WPARAM(1)), None);
+        if !demo {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(60));
+                updater::clean_up();
+            });
+        }
         if updated {
             show_notice(
                 window,
@@ -1014,8 +1059,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     state.check_receivers();
                     let mic_changed = state.check_mic_fix();
                     let lights = state.check_lights().then(|| state.lights.clone());
-                    if Instant::now() >= state.next_update {
+                    if state.preferences.update_check && Instant::now() >= state.next_update {
                         state.check_updates(false);
+                    }
+                    if state.wants_update() && is_quiet() {
+                        state.install_update(false);
                     }
                     let warning = if changed { state.low_battery_notice() } else { None };
                     let due = (state.pending.is_none() && !state.demo)
@@ -1582,6 +1630,8 @@ fn flyout_settings_state() -> flyout::SettingsState {
             expanded: state.preferences.expanded.clone(),
             offline_open: state.preferences.offline_open,
             bt_sound_fix: state.preferences.bt_sound_fix,
+            update_check: state.preferences.update_check,
+            update_install: state.preferences.update_install,
         }
     })
 }
@@ -1704,6 +1754,8 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
             }
             (27, 0)
         }
+        flyout::Action::ToggleUpdateCheck => (28, 0),
+        flyout::Action::ToggleUpdateInstall => (29, 0),
     }
 }
 
@@ -1949,6 +2001,19 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                     state.preferences.save();
                 }
             });
+        }
+        28 | 29 => {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let state = state.as_mut().unwrap();
+                let preferences = &mut state.preferences;
+                let on = if code == 28 { &mut preferences.update_check } else { &mut preferences.update_install };
+                *on = !*on;
+                if !state.demo {
+                    state.preferences.save();
+                }
+            });
+            refresh_flyout();
         }
         25 => {
             STATE.with(|state| {
@@ -2556,7 +2621,7 @@ fn complete_job(window: HWND, job: Job) {
                 } else {
                     notice(window, &tr("No newer release is available."));
                 }
-            } else if let Some(version) = new_version {
+            } else if let Some(version) = new_version.filter(|_| !STATE.with(|state| state.borrow().as_ref().unwrap().wants_update())) {
                 show_notice(
                     window,
                     Notice::with(gearbar::icons::Icon::Download, tr("Update available"), format!("GearBar {version}")),
@@ -2564,7 +2629,29 @@ fn complete_job(window: HWND, job: Job) {
                 );
             }
         }
-        Job::Update(Err(error), true) | Job::Install(Err(error)) => show_notice(window, Notice::warning(error), 8000),
+        Job::Update(Err(error), true) => {
+            let text = trf(
+                "Could not check for updates:\n{error}\n\nNew versions are also on GitHub:\n{url}",
+                &[("error", &error), ("url", updater::PAGE)],
+            );
+            show_notice(window, Notice::warning(text), 8000);
+        }
+        // The successor of a program without an installer waits for this one to end.
+        Job::Install(Ok(true), _) => unsafe {
+            let _ = DestroyWindow(window);
+        },
+        Job::Install(Err(error), manual) => {
+            // Nothing was installed: the next check may try again.
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let state = state.as_mut().unwrap();
+                state.preferences.update_tried.clear();
+                state.preferences.save();
+            });
+            if manual {
+                show_notice(window, Notice::warning(trf("Could not install the update:\n{error}", &[("error", &error)])), 8000);
+            }
+        }
         _ => {}
     }
 }
@@ -2573,10 +2660,8 @@ fn start_update() {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         let state = state.as_mut().unwrap();
-        if state.job.is_none()
-            && let Some(release) = state.update.take()
-        {
-            state.do_job(move || Job::Install(updater::install(&release)));
+        if state.job.is_none() && state.update.is_some() {
+            state.install_update(true);
         }
     });
 }

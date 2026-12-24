@@ -422,3 +422,4 @@ Rainbow = 무지개
 Device default = 장치 기본값
 Turn on = 켜기
 Another program changed it = 다른 프로그램이 변경함
+Could not install the update:\n{error} = 업데이트를 설치하지 못했습니다:\n{error}

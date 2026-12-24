@@ -422,3 +422,4 @@ Rainbow = Duha
 Device default = Výchozí zařízení
 Turn on = Zapnout
 Another program changed it = Změnil jiný program
+Could not install the update:\n{error} = Aktualizaci se nepodařilo nainstalovat:\n{error}

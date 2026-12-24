@@ -422,3 +422,4 @@ Rainbow = 彩虹
 Device default = 设备默认
 Turn on = 打开
 Another program changed it = 已被其他程序更改
+Could not install the update:\n{error} = 无法安装更新：\n{error}

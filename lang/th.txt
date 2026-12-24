@@ -422,3 +422,4 @@ Rainbow = สายรุ้ง
 Device default = ค่าเริ่มต้นของอุปกรณ์
 Turn on = เปิด
 Another program changed it = โปรแกรมอื่นเปลี่ยนแล้ว
+Could not install the update:\n{error} = ติดตั้งการอัปเดตไม่ได้:\n{error}

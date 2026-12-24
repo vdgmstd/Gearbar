@@ -422,3 +422,4 @@ Rainbow = Rainbow
 Device default = Device default
 Turn on = Turn on
 Another program changed it = Another program changed it
+Could not install the update:\n{error} = Could not install the update:\n{error}

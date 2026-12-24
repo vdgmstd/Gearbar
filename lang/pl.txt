@@ -422,3 +422,4 @@ Rainbow = Tęcza
 Device default = Domyślne urządzenia
 Turn on = Włącz
 Another program changed it = Zmienione przez inny program
+Could not install the update:\n{error} = Nie udało się zainstalować aktualizacji:\n{error}

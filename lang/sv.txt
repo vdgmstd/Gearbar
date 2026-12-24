@@ -422,3 +422,4 @@ Rainbow = Regnbåge
 Device default = Enhetens standard
 Turn on = Slå på
 Another program changed it = Ändrat av ett annat program
+Could not install the update:\n{error} = Det gick inte att installera uppdateringen:\n{error}

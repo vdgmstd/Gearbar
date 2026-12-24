@@ -94,6 +94,13 @@ pub struct Preferences {
     pub mic_blocked: BTreeSet<String>,
     /// The looks chosen for lights: most devices forget theirs without power.
     pub lights: Looks,
+    /// Look for a new release by itself. Default on.
+    pub update_check: bool,
+    /// Install a new release by itself. Default on.
+    pub update_install: bool,
+    /// The release last installed by itself: when that did not work out, it is only announced, not
+    /// tried again and again.
+    pub update_tried: String,
 }
 
 impl Preferences {
@@ -164,6 +171,9 @@ impl Preferences {
                 .as_object()
                 .map(|obj| obj.iter().filter_map(|(key, look)| Some((key.clone(), Look::from_json(look)?))).collect())
                 .unwrap_or_default(),
+            update_check: json["update_check"].as_bool().unwrap_or(true),
+            update_install: json["update_install"].as_bool().unwrap_or(true),
+            update_tried: json["update_tried"].as_str().unwrap_or_default().to_owned(),
         };
         if !demo {
             crate::theme::set_light(preferences.light);
@@ -216,6 +226,9 @@ impl Preferences {
                 "mic_allowed": self.mic_allowed,
                 "mic_blocked": self.mic_blocked,
                 "lights": self.lights.iter().map(|(key, look)| (key.clone(), look.to_json())).collect::<Map<_, _>>(),
+                "update_check": self.update_check,
+                "update_install": self.update_install,
+                "update_tried": self.update_tried,
             })
             .to_string(),
         );

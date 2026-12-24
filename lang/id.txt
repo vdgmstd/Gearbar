@@ -422,3 +422,4 @@ Rainbow = Pelangi
 Device default = Bawaan perangkat
 Turn on = Nyalakan
 Another program changed it = Diubah oleh program lain
+Could not install the update:\n{error} = Tidak dapat memasang pembaruan:\n{error}

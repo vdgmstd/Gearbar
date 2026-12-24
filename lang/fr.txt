@@ -422,3 +422,4 @@ Rainbow = Arc-en-ciel
 Device default = Par défaut
 Turn on = Allumer
 Another program changed it = Modifié par un autre programme
+Could not install the update:\n{error} = Impossible d’installer la mise à jour :\n{error}

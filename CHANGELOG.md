@@ -15,6 +15,8 @@ matching GitHub release.
 - Lighting drivers for Windows Dynamic Lighting, Razer, ASUS ROG / TUF, SteelSeries, Logitech G, NZXT, Lian Li,
   Cooler Master and HyperX. Confirmed on a Razer BlackWidow V4 Pro, a Razer Basilisk V3 Pro and a Gigabyte
   B850M EAGLE WIFI7; the others wait for a confirmation on hardware.
+- **Automatic updates** from GitHub releases, checked against the release's SHA-256 list, for the installed and the
+  portable version. Checking and installing can be switched off separately in *Settings → System*.
 
 ### Fixed
 

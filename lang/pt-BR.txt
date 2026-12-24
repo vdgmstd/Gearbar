@@ -422,3 +422,4 @@ Rainbow = Arco-íris
 Device default = Padrão do dispositivo
 Turn on = Ligar
 Another program changed it = Outro programa alterou
+Could not install the update:\n{error} = Não foi possível instalar a atualização:\n{error}
