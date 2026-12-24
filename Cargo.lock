@@ -51,7 +51,9 @@ dependencies = [
  "embed-resource",
  "serde_json",
  "windows",
+ "windows-core",
  "windows-future",
+ "windows-numerics",
 ]
 
 [[package]]

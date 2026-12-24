@@ -719,7 +719,8 @@ fn open(
             WS_EX_APPWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             CLASS,
             PCWSTR(title.as_ptr()),
-            WS_POPUP,
+            // The frames leave the boxes to type in alone.
+            WS_POPUP | WS_CLIPCHILDREN,
             x,
             y,
             width,
@@ -1380,6 +1381,9 @@ fn use_layered_updates(window: HWND) -> bool {
             crate::anim::layered_updates(window, !child_shown);
             if !child_shown {
                 SetWindowLongPtrW(window, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            } else if let Ok(child) = GetWindow(window, GW_CHILD) {
+                // What it has drawn so far went with the layered picture.
+                let _ = InvalidateRect(Some(child), None, true);
             }
         }
     }
@@ -2078,8 +2082,8 @@ fn draw_device(
         let batt_rect = RECT { left: batt_x - s(2), top: y, right: client_w - s(PAD) + s(2), bottom: y + row_h };
 
         // The options' chevron, like the "Disconnected devices" header's: right when folded,
-        // down when unfolded.
-        let fold_rect = fold.map(|open| {
+        // down when unfolded. The rename box takes its place.
+        let fold_rect = fold.filter(|_| !editing).map(|open| {
             let chevron = if open { Icon::ChevronDown } else { Icon::ChevronRight };
             icons::draw(hdc, chevron, fold_x, btn_y, btn, COLORREF(theme().icon));
             RECT { left: fold_x - hit_pad, top: btn_y - hit_pad, right: fold_x + btn + hit_pad, bottom: btn_y + btn + hit_pad }
@@ -3081,6 +3085,7 @@ fn open_picker(window: HWND, key: &str) {
         SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
         let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass as *const () as usize as isize);
         EDIT_PREV.set(prev);
+        crate::fluent::make_child_solid(edit);
         PICKER.with(|p| *p.borrow_mut() = Some(IconPicker { key: key.to_owned(), query: String::new(), edit, font }));
         fit_to_content(window);
         // Lay the card out now (the paint after this one would be too late for the first frame).
@@ -3137,7 +3142,6 @@ fn place_search_edit(window: HWND) {
         let size = (current.right - current.left, current.bottom - current.top);
         if origin.x != rect.left || origin.y != rect.top || size != (rect.right - rect.left, rect.bottom - rect.top) {
             let _ = MoveWindow(edit, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, true);
-            crate::fluent::keep_opaque(window, Some(search));
         }
     }
 }
@@ -3171,7 +3175,6 @@ fn close_picker(window: HWND) -> bool {
             let _ = ShowWindow(edit, SW_HIDE);
         }
     }
-    crate::fluent::keep_opaque(window, None);
     PICKER_HITS.set(Vec::new());
     BUTTON_HOVER.set(None);
     unsafe {
@@ -3517,7 +3520,6 @@ fn destroy_edit(_emit_cancel: bool) {
     }
     let parent = WINDOW.get();
     if !parent.is_invalid() {
-        crate::fluent::keep_opaque(parent, None);
         unsafe {
             let _ = InvalidateRect(Some(parent), None, false);
             if !settings_is_open() && !cascade_is_open() {
@@ -3618,8 +3620,8 @@ fn begin_edit(window: HWND, key: &str, name: &str, row_top: i32) {
         SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass as *const () as usize as isize);
         EDIT_PREV.set(prev);
+        crate::fluent::make_child_solid(edit);
         EDIT.with(|e| *e.borrow_mut() = Some(EditState { key: key.to_owned(), hwnd: edit, font }));
-        crate::fluent::keep_opaque(window, Some(rect));
         let _ = SetFocus(Some(edit));
         let _ = InvalidateRect(Some(window), None, false);
     }

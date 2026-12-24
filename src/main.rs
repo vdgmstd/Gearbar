@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case)] // the binary is named GearBar.exe
 
+mod acrylic;
 mod anim;
 mod app_icon;
 mod chart;

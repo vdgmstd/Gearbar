@@ -1040,6 +1040,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
                     let _ = SetTimer(Some(window), RESUME_TIMER, RESUME_MS, None);
                 }
+                follow_transparency(window);
                 LRESULT(1)
             }
             WM_TIMER if wparam.0 == RESUME_TIMER => {
@@ -1138,6 +1139,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 // Taskbar light/dark follows SystemUsesLightTheme; ImmersiveColorSet fires on flip.
                 RESAMPLE_UNTIL.set(Some(Instant::now() + Duration::from_secs(3)));
                 repaint_taskbars();
+                follow_transparency(window);
                 LRESULT(0)
             }
             WM_LBUTTONDOWN if window != CONTROLLER.get() => {
@@ -1650,6 +1652,20 @@ fn flyout_settings_state() -> flyout::SettingsState {
             update_install: state.preferences.update_install,
         }
     })
+}
+
+/// "Transparency effects" or the battery saver may have been switched: open windows follow.
+fn follow_transparency(window: HWND) {
+    if window != CONTROLLER.get() {
+        return;
+    }
+    let translucent = crate::acrylic::wanted();
+    crate::acrylic::forget_settings();
+    if translucent != crate::acrylic::wanted() {
+        flyout::on_theme_changed();
+        chart::repaint_if_open();
+        refresh_flyout();
+    }
 }
 
 fn refresh_flyout() {

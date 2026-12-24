@@ -334,11 +334,13 @@ pub fn present_layered(window: HWND, memory: windows::Win32::Graphics::Gdi::HDC,
             ULW_ALPHA,
         );
     }
+    crate::acrylic::follow(window);
 }
 
 /// Makes `window` a layered window with constant `alpha`. The DWM acrylic and rounded corners stay
 /// as they are (a layered window at 255 looks the same), so the style can stay on afterwards.
 fn set_alpha(window: HWND, alpha: u8, click_through: bool) {
+    crate::acrylic::set_opacity(window, alpha);
     unsafe {
         let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
         let mut wanted = ex | WS_EX_LAYERED.0 as isize;

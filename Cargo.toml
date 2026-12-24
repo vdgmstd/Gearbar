@@ -24,6 +24,13 @@ path = "src/main.rs"
 [dependencies.windows-future]
 version = "0.3.2"
 
+# For the `implement` macro (src/acrylic.rs).
+[dependencies.windows-core]
+version = "0.62.2"
+
+[dependencies.windows-numerics]
+version = "0.3"
+
 [dependencies.serde_json]
 version = "1.0"
 
@@ -84,6 +91,15 @@ features = [
   "Devices_Power",
   "System_Power",
   "Foundation_Collections",
+  "Foundation_Numerics",
+  "Graphics_Effects",
+  "System",
+  "UI",
+  "UI_Composition",
+  "UI_Composition_Desktop",
+  "Win32_Graphics_Direct2D",
+  "Win32_System_WinRT_Composition",
+  "Win32_System_WinRT_Graphics_Direct2D",
 ]
 
 [lints.rust]

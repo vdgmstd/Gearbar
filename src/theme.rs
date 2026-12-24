@@ -11,6 +11,8 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub light: bool,
+    /// What the material behind the windows usually looks like, or the solid colour in its place.
+    pub base: u32,
     pub bg: u32,
     pub cascade_bg: u32,
     pub hover: u32,
@@ -43,7 +45,13 @@ pub fn is_light() -> bool {
 }
 
 pub fn get() -> Palette {
-    if is_light() { fluent_light() } else { fluent_dark() }
+    let base = match (is_light(), crate::acrylic::wanted()) {
+        (false, true) => 0x21,
+        (false, false) => 0x1C,
+        (true, true) => 0xE5,
+        (true, false) => 0xEE,
+    };
+    if is_light() { fluent_light(base) } else { fluent_dark(base) }
 }
 
 /// UI chrome accent (footer actions, settings values, selection): the Windows accent.
@@ -124,54 +132,72 @@ pub fn caution_rgb() -> [u8; 3] {
     if is_light() { [0x9D, 0x5D, 0x00] } else { [0xFC, 0xE1, 0x00] }
 }
 
-/// Windows 11 dark, toned like the Start menu: #202020 surface, darker command bar.
-fn fluent_dark() -> Palette {
+/// `level` under a layer of white (`top` 255) or black (0) at `alpha`.
+const fn layer(level: u32, top: u32, alpha: u32) -> u32 {
+    (top * alpha + level * (255 - alpha) + 127) / 255
+}
+
+const fn grey(level: u32) -> u32 {
+    level * 0x01_0101
+}
+
+/// Windows 11 dark: the layers WinUI and the quick settings put on the material (white at the
+/// alphas of LayerOnAcrylicFillColorDefault, SubtleFillColor*, ControlFillColor*), as they look on
+/// a material of brightness `base`.
+fn fluent_dark(base: u32) -> Palette {
+    let panel = layer(base, 255, 0x09);
+    let on_panel = |alpha: u32| grey(layer(panel, 255, alpha));
     Palette {
         light: false,
-        bg: 0x00_20_20_20,
-        cascade_bg: 0x00_20_20_20,
-        hover: 0x00_2d_2d_2d,
-        selected: 0x00_29_29_29,
-        border: 0x00_3a_3a_3a,
-        divider: 0x00_2e_2e_2e,
-        edit_bg: 0x00_1a_1a_1a,
-        drag_hole: 0x00_1a_1a_1a,
-        drag_float: 0x00_2d_2d_2d,
-        button: 0x00_2d_2d_2d,
+        base: grey(base),
+        bg: grey(panel),
+        cascade_bg: grey(panel),
+        hover: on_panel(0x0F),
+        selected: on_panel(0x0A),
+        border: on_panel(0x1E),
+        divider: on_panel(0x12),
+        edit_bg: grey(layer(panel, 0, 0x30)),
+        drag_hole: grey(layer(panel, 0, 0x30)),
+        drag_float: on_panel(0x0F),
+        button: on_panel(0x0F),
         text: 0x00_ff_ff_ff,
-        text_secondary: 0x00_c5_c5_c5,
-        text_muted: 0x00_9a_9a_9a,
+        text_secondary: 0x00_cc_cc_cc,
+        text_muted: 0x00_9e_9e_9e,
         icon: 0x00_ff_ff_ff,
-        icon_muted: 0x00_9a_9a_9a,
-        plot_bg: 0x00_1c_1c_1c,
-        layer: 0x00_1a_1a_1a,
-        card: 0x00_2b_2b_2b,
-        card_hover: 0x0032_3232,
+        icon_muted: 0x00_9e_9e_9e,
+        plot_bg: grey(layer(panel, 0, 0x20)),
+        layer: grey(base),
+        card: on_panel(0x0D),
+        card_hover: on_panel(0x15),
     }
 }
 
-/// Windows 11 light, toned like the Start menu: #F3F3F3 surface, slightly darker command bar.
-fn fluent_light() -> Palette {
+/// Windows 11 light, made the same way.
+fn fluent_light(base: u32) -> Palette {
+    let panel = layer(base, 255, 0x40);
+    let white = |alpha: u32| grey(layer(panel, 255, alpha));
+    let black = |alpha: u32| grey(layer(panel, 0, alpha));
     Palette {
         light: true,
-        bg: 0x00_f3_f3_f3,
-        cascade_bg: 0x00_f3_f3_f3,
-        hover: 0x00_e9_e9_e9,
-        selected: 0x00_ed_ed_ed,
-        border: 0x00_d9_d9_d9,
-        divider: 0x00_e0_e0_e0,
-        edit_bg: 0x00_fb_fb_fb,
-        drag_hole: 0x00_e6_e6_e6,
-        drag_float: 0x00_fb_fb_fb,
-        button: 0x00_fb_fb_fb,
+        base: grey(base),
+        bg: grey(panel),
+        cascade_bg: grey(panel),
+        hover: black(0x09),
+        selected: black(0x06),
+        border: black(0x1A),
+        divider: black(0x0F),
+        edit_bg: white(0xB3),
+        drag_hole: black(0x0F),
+        drag_float: white(0xB3),
+        button: white(0xB3),
         text: 0x00_1a_1a_1a,
-        text_secondary: 0x00_5c_5c_5c,
-        text_muted: 0x00_86_86_86,
+        text_secondary: 0x00_5a_5a_5a,
+        text_muted: 0x00_80_80_80,
         icon: 0x00_1a_1a_1a,
-        icon_muted: 0x00_86_86_86,
-        plot_bg: 0x00_f9_f9_f9,
-        layer: 0x00_eb_eb_eb,
-        card: 0x00_fb_fb_fb,
-        card_hover: 0x00_f5_f5_f5,
+        icon_muted: 0x00_80_80_80,
+        plot_bg: white(0x60),
+        layer: grey(base),
+        card: white(0xB3),
+        card_hover: white(0x80),
     }
 }

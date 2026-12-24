@@ -18,8 +18,14 @@ matching GitHub release.
 - **Automatic updates** from GitHub releases, checked against the release's SHA-256 list, for the installed and the
   portable version. Checking and installing can be switched off separately in *Settings → System*.
 
+### Changed
+
+- The windows have the same background as Windows 11's own panels (quick settings, calendar), in the light and in the
+  dark theme, over any wallpaper. With *Transparency effects* off they use the solid colours Windows uses then.
+
 ### Fixed
 
+- The box for renaming a device and the icon search stayed blank until something was typed.
 - ASUS ROG / TUF mice always showed as asleep on their receiver and not at all on the cable.
 - Settings longer than about 1000 characters were read as missing and replaced with the defaults.
 - The flyout closed when a slider was dragged past its edge.
