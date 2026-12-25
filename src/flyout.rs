@@ -169,6 +169,8 @@ pub enum Action {
         looks: Looks,
         settled: bool,
     },
+    /// Settings window → control the lights of devices or leave them alone.
+    ToggleLightingControl,
     /// Settings window → look for updates by itself on / off.
     ToggleUpdateCheck,
     /// Settings window → save a backup to a file / restore one / show the automatic ones.
@@ -219,6 +221,8 @@ pub struct SettingsState {
     pub expanded: BTreeSet<String>,
     /// "Fix Bluetooth sound quality" is on.
     pub bt_sound_fix: bool,
+    /// GearBar controls the lights of devices.
+    pub lighting: bool,
     pub update_check: bool,
     /// The backup buttons work: not with `--demo`, which leaves everything as it is.
     pub backup: bool,
@@ -6273,6 +6277,7 @@ mod tests {
                 lights_open: true,
                 expanded: Default::default(),
                 bt_sound_fix: true,
+                lighting: true,
                 update_check: true,
                 backup: true,
             },

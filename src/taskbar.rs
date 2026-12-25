@@ -571,12 +571,27 @@ impl State {
     }
 
     fn start_lights(&mut self) {
-        if self.demo {
+        if self.demo || !self.preferences.lighting {
             return;
         }
         let controller = CONTROLLER.get().0 as isize;
+        // A new worker counts the changes from the start.
+        self.lights_seq = 0;
         self.lights_worker = Some(lighting::start(self.preferences.lights.clone(), move || notify_read_done(controller)));
         self.scan_lights(Again::No);
+    }
+
+    /// Starts or ends the control of lights as the settings say. Without it no light is looked for
+    /// or touched; an effect GearBar drew leaves one colour, as when GearBar closes.
+    fn follow_lighting(&mut self) {
+        if !self.preferences.lighting {
+            self.stop_lights();
+            self.lights.clear();
+        } else if self.demo {
+            self.lights = lighting::sample();
+        } else if self.lights_worker.is_none() {
+            self.start_lights();
+        }
     }
 
     /// The lowest battery among the devices in use, for the light effect that shows it.
@@ -723,6 +738,7 @@ impl State {
             allow_microphones(allowed);
         }
         self.on_sound_fix_changed();
+        self.follow_lighting();
         // Only the lights the backup knows: the others stay as they are.
         let mentioned = |key: &String| backup.preferences["lights"].get(key).is_some();
         let looks: lighting::Looks =
@@ -1860,6 +1876,7 @@ fn flyout_settings_state() -> flyout::SettingsState {
             offline_open: state.preferences.offline_open,
             lights_open: state.preferences.lights_open,
             bt_sound_fix: state.preferences.bt_sound_fix,
+            lighting: state.preferences.lighting,
             update_check: state.preferences.update_check,
             backup: !state.demo,
         }
@@ -1889,6 +1906,20 @@ fn stop_lights() {
             state.stop_lights();
         }
     });
+}
+
+/// Shows the lights after their control was switched on or off: without it none, and their window
+/// closes.
+fn show_lighting_switched() {
+    let (on, lights) = STATE.with(|state| {
+        let state = state.borrow();
+        let state = state.as_ref().unwrap();
+        (state.preferences.lighting, state.lights.clone())
+    });
+    if !on && crate::lighting_window::is_open() {
+        crate::lighting_window::close();
+    }
+    show_lights(&lights);
 }
 
 /// Hands the lights to the windows that show them, and listens to the keyboard while one shows the
@@ -2007,6 +2038,7 @@ fn action_message(action: flyout::Action) -> (usize, isize) {
             (24, 0)
         }
         flyout::Action::ToggleBluetoothSoundFix => (25, 0),
+        flyout::Action::ToggleLightingControl => (35, 0),
         flyout::Action::SetMicAllowed { key, allowed } => {
             if let Ok(mut slot) = FLYOUT_MIC.lock() {
                 *slot = Some((key, allowed));
@@ -2291,6 +2323,19 @@ fn handle_flyout_action(window: HWND, code: usize, extra: isize) {
                     state.preferences.save();
                 }
             });
+        }
+        35 => {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let state = state.as_mut().unwrap();
+                state.preferences.lighting = !state.preferences.lighting;
+                if !state.demo {
+                    state.preferences.save();
+                }
+                state.follow_lighting();
+            });
+            show_lighting_switched();
+            refresh_flyout();
         }
         28 => {
             STATE.with(|state| {
@@ -3081,7 +3126,7 @@ fn restore_backup(window: HWND, backup: &Backup) {
         restore_failed(window, &error);
         return;
     }
-    let (strip, all, lights, startup) = STATE.with(|state| {
+    let (strip, all, startup) = STATE.with(|state| {
         let state = state.borrow();
         let state = state.as_ref().unwrap();
         let preferences = &state.preferences;
@@ -3089,7 +3134,7 @@ fn restore_backup(window: HWND, backup: &Backup) {
         crate::theme::set_low_battery(preferences.low_battery);
         strip::set_style(preferences.strip_style);
         crate::i18n::set_language(&preferences.language);
-        (state.visible(), state.flyout_devices(), state.lights.clone(), preferences.apply_startup())
+        (state.visible(), state.flyout_devices(), preferences.apply_startup())
     });
     unsafe {
         sync_taskbars(&strip, true);
@@ -3099,7 +3144,7 @@ fn restore_backup(window: HWND, backup: &Backup) {
         restore_pointer(pointer);
     }
     flyout::on_theme_changed();
-    show_lights(&lights);
+    show_lighting_switched();
     refresh_flyout();
     // Its history is read when it paints.
     chart::refresh_names(&all);

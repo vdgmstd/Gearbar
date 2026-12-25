@@ -475,3 +475,5 @@ Downloading: {size} MB = Đang tải xuống: {size} MB
 Checking the download... = Đang kiểm tra tệp đã tải…
 Installing. GearBar starts again in a moment. = Đang cài đặt. GearBar sẽ khởi động lại ngay.
 A new version is announced; it is installed when you agree. = Phiên bản mới sẽ được thông báo và chỉ cài khi bạn đồng ý.
+Control the lighting = Điều khiển ánh sáng
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Tắt: GearBar không động đến đèn của thiết bị và ẩn chúng khỏi danh sách thiết bị. Cài đặt ánh sáng của bạn được giữ lại.

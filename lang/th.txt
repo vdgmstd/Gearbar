@@ -475,3 +475,5 @@ Downloading: {size} MB = กำลังดาวน์โหลด: {size} MB
 Checking the download... = กำลังตรวจสอบไฟล์ที่ดาวน์โหลด…
 Installing. GearBar starts again in a moment. = กำลังติดตั้ง GearBar จะเริ่มใหม่ในอีกครู่
 A new version is announced; it is installed when you agree. = จะแจ้งเมื่อมีเวอร์ชันใหม่ และติดตั้งเมื่อคุณยินยอม
+Control the lighting = ควบคุมแสงไฟ
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = ปิด: GearBar จะไม่ยุ่งกับไฟของอุปกรณ์และซ่อนจากรายการอุปกรณ์ การตั้งค่าแสงไฟของคุณจะยังอยู่

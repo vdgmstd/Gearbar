@@ -475,3 +475,5 @@ Downloading: {size} MB = Downloaden: {size} MB
 Checking the download... = Download controleren…
 Installing. GearBar starts again in a moment. = Installeren. GearBar start zo opnieuw.
 A new version is announced; it is installed when you agree. = Een nieuwe versie wordt gemeld en pas geïnstalleerd als je akkoord gaat.
+Control the lighting = Verlichting bedienen
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Uit: GearBar laat de verlichting van je apparaten met rust en verbergt die in de apparatenlijst. Je lichtinstellingen blijven bewaard.

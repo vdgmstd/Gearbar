@@ -475,3 +475,5 @@ Downloading: {size} MB = Hämtar: {size} MB
 Checking the download... = Kontrollerar hämtningen…
 Installing. GearBar starts again in a moment. = Installerar. GearBar startar om strax.
 A new version is announced; it is installed when you agree. = En ny version meddelas och installeras först när du godkänner.
+Control the lighting = Styr belysningen
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Av: GearBar rör inte enheternas belysning och döljer den i enhetslistan. Dina belysningsinställningar sparas.
