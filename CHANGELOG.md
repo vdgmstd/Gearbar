@@ -7,6 +7,18 @@ matching GitHub release.
 
 ## [Unreleased]
 
+## [1.7.7] - 2026-12-25
+
+Bluetooth speakers and headsets show their level again.
+
+### Fixed
+
+- Bluetooth speakers, headphones and headsets whose microphone is not allowed (GearBar does that itself with *Fix
+  Bluetooth sound quality*) showed "?" since 1.7.5 although Windows had their level. The microphone alone no longer
+  decides: the level shows while the hands-free link is up, which its output tells too, and whenever Windows has just
+  read it. A level from before the computer was started still counts as an old one.
+- The reason shown with "?" now is *no hands-free connection* instead of *microphone is off*.
+
 ## [1.7.6] - 2026-12-24
 
 Updates ask first and show their progress.
@@ -128,7 +140,8 @@ First public release of GearBar on GitHub: wireless device batteries right on th
 - README in English and Russian with screenshots and the device coverage table.
 - GPL-3.0-or-later `LICENSE` and a `NOTICE` crediting the author and the protocol references.
 
-[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.6...develop
+[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.7...develop
+[1.7.7]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.7
 [1.7.6]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.6
 [1.7.5]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.5
 [1.7.4]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.4
