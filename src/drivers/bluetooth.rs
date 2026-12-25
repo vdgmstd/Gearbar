@@ -1,8 +1,8 @@
 //! Bluetooth fallback: Windows keeps the level it reads over HFP (classic) or the GATT Battery
 //! Service (LE) in a device property, the same value Settings > Bluetooth & devices shows. A
-//! classic device's level is only refreshed while its hands-free link is up: with the microphone
-//! not allowed, or a device connected for stereo only, the property keeps an old level, which is
-//! not shown (the level reads "?").
+//! classic device's level is only refreshed while its hands-free link is up: with a device
+//! connected for stereo only the property keeps an old level, which is not shown (the level reads
+//! "?").
 //! When that property is missing, mice/keyboards/headsets are also probed over the standard BLE
 //! Battery Service (GATT 0x2A19). Fast Pair earbuds get their left / right / case split from BLE
 //! broadcasts.
@@ -15,7 +15,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName, DEVPKEY_DeviceContainer_Category};
 
-use super::sdi::{BT_BATTERY, BT_BATTERY_TIME, CLASS_OF_DEVICE, DevSet, IS_CONNECTED, container_of_interface};
+use super::sdi::{BT_BATTERY, BT_BATTERY_TIME, CLASS_OF_DEVICE, DevSet, IS_CONNECTED, NODE_STARTED, container_of_interface};
 use crate::audio_endpoints;
 use crate::ble;
 use crate::device::{DeviceKind, DeviceStatus, NoLevel, PollContext};
@@ -152,6 +152,8 @@ struct Found {
     classic: bool,
     /// When Windows wrote the level (FILETIME).
     updated: Option<u64>,
+    /// When the hands-free service the level came over was started, with the computer (FILETIME).
+    started: Option<u64>,
     /// Set when the level is an old one.
     no_level: Option<NoLevel>,
 }
@@ -162,6 +164,13 @@ const TICKS_PER_SEC: u64 = 10_000_000;
 /// After the hands-free link comes up, a level written before it was last seen down is held back
 /// this long for the device's own report (it usually comes within a second or two of connecting).
 const FRESH_WAIT: u64 = 60 * TICKS_PER_SEC;
+
+/// A level written this recently counts whatever the hands-free link looks like: Windows has just
+/// heard from the device.
+const RECENT: u64 = 30 * 60 * TICKS_PER_SEC;
+
+/// The device nodes of the hands-free service, where Windows keeps the level read over it.
+const HANDS_FREE_NODE: &str = "BTHENUM\\{0000111E-";
 
 fn now_filetime() -> u64 {
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
@@ -192,12 +201,18 @@ impl LinkSeen {
 static LINKS: Mutex<BTreeMap<String, LinkSeen>> = Mutex::new(BTreeMap::new());
 
 /// Whether the level Windows keeps for a classic device is its level now (None) or an old one.
-/// `link_up`: whether its hands-free link is up (None: it has no microphone Windows knows of, so
-/// nothing tells). `updated`: when Windows wrote the level. `seen` already holds this poll.
-fn classic_level(link_up: Option<bool>, updated: Option<u64>, seen: LinkSeen, now: u64) -> Option<NoLevel> {
+/// `link_up`: whether its hands-free link is up (None: nothing tells). `updated`: when Windows
+/// wrote the level; `started`: when its hands-free service came up. `seen` already holds this poll.
+fn classic_level(link_up: Option<bool>, updated: Option<u64>, started: Option<u64>, seen: LinkSeen, now: u64) -> Option<NoLevel> {
+    // Written before the computer (or its Bluetooth adapter) last started, so in an earlier
+    // connection.
+    if updated.zip(started).is_some_and(|(updated, started)| updated < started) {
+        return Some(if link_up == Some(true) { NoLevel::Waiting } else { NoLevel::NoLink });
+    }
     match link_up {
         None => None,
-        Some(false) => Some(NoLevel::MicOff),
+        Some(false) if updated.is_some_and(|updated| now.saturating_sub(updated) < RECENT) => None,
+        Some(false) => Some(NoLevel::NoLink),
         Some(true) => match (updated, seen.down_at) {
             // Written before the link was last seen down: from an earlier connection. The device
             // reports again right after connecting; a device that does not keeps its old level.
@@ -329,6 +344,7 @@ pub fn poll(ctx: &mut PollContext) {
             connected: conn,
             classic: inst.starts_with("BTHENUM\\"),
             updated: n.filetime(&BT_BATTERY_TIME),
+            started: if inst.starts_with(HANDS_FREE_NODE) { n.filetime(&NODE_STARTED) } else { None },
             no_level: None,
         };
         levels.entry(cid).or_default().push(found);
@@ -352,7 +368,7 @@ pub fn poll(ctx: &mut PollContext) {
                 seen.saw(up, now);
             }
             for f in found.iter_mut().filter(|f| f.classic) {
-                f.no_level = classic_level(link_up, f.updated, *seen, now);
+                f.no_level = classic_level(link_up, f.updated, f.started, *seen, now);
             }
         }
         if let Some(best) = pick_level(found) {
@@ -432,7 +448,15 @@ pub fn poll(ctx: &mut PollContext) {
             read.map(|pct| (pct, None))
         };
         if let Some((pct, no_level)) = level {
-            let found = Found { pct, name: strip_service_suffix(name.clone()), connected: true, classic: false, updated: None, no_level };
+            let found = Found {
+                pct,
+                name: strip_service_suffix(name.clone()),
+                connected: true,
+                classic: false,
+                updated: None,
+                started: None,
+                no_level,
+            };
             battery.insert(cid.clone(), found);
         }
     }
@@ -571,7 +595,7 @@ mod tests {
 
     #[test]
     fn sony_levels_replace_the_old_one() {
-        let old = DeviceStatus { kind: DeviceKind::Earbuds, level_text: "?".into(), no_level: Some(NoLevel::MicOff), ..Default::default() };
+        let old = DeviceStatus { kind: DeviceKind::Earbuds, level_text: "?".into(), no_level: Some(NoLevel::NoLink), ..Default::default() };
         let mut s = old.clone();
         let buds =
             sony_headphones::Levels { left: Some((80, false)), right: Some((75, false)), case: Some((40, true)), ..Default::default() };
@@ -589,28 +613,46 @@ mod tests {
         // Nothing read: as it was.
         let mut s = old.clone();
         apply_sony(&mut s, &sony_headphones::Levels::default());
-        assert_eq!((s.percent, s.no_level), (-1, Some(NoLevel::MicOff)));
+        assert_eq!((s.percent, s.no_level), (-1, Some(NoLevel::NoLink)));
     }
 
     fn found(pct: u8, connected: bool, no_level: Option<NoLevel>) -> Found {
-        Found { pct, name: String::new(), connected, classic: true, updated: None, no_level }
+        Found { pct, name: String::new(), connected, classic: true, updated: None, started: None, no_level }
     }
 
-    /// The real case: earbuds connected for stereo with the hands-free microphone not allowed,
-    /// Windows still holding the 2 % it read two days earlier.
+    /// The real case: earbuds connected for stereo only, Windows still holding the 2 % it read two
+    /// days earlier.
     #[test]
     fn an_old_hands_free_level_is_not_shown() {
         let now = 1_000_000 * S;
         let two_days_ago = now - 2 * 86_400 * S;
         let mut seen = LinkSeen::default();
         seen.saw(false, now);
-        assert_eq!(classic_level(Some(false), Some(two_days_ago), seen, now), Some(NoLevel::MicOff));
-        // Nothing tells (no microphone Windows knows of): Windows' level, as before.
-        assert_eq!(classic_level(None, Some(two_days_ago), LinkSeen::default(), now), None);
-        // Up since GearBar started: the level is current.
+        assert_eq!(classic_level(Some(false), Some(two_days_ago), None, seen, now), Some(NoLevel::NoLink));
+        // Nothing tells (no hands-free endpoint Windows knows of): Windows' level, as before.
+        assert_eq!(classic_level(None, Some(two_days_ago), None, LinkSeen::default(), now), None);
+        // Up since GearBar started: the level is current ...
         let mut up = LinkSeen::default();
         up.saw(true, now);
-        assert_eq!(classic_level(Some(true), Some(two_days_ago), up, now), None);
+        assert_eq!(classic_level(Some(true), Some(two_days_ago), None, up, now), None);
+        // ... unless the computer was started since it was written.
+        let booted = Some(now - 3600 * S);
+        assert_eq!(classic_level(Some(true), Some(two_days_ago), booted, up, now), Some(NoLevel::Waiting));
+        assert_eq!(classic_level(None, Some(two_days_ago), booted, seen, now), Some(NoLevel::NoLink));
+    }
+
+    /// The real case: a speaker that reported its 90 % on connecting showed "?".
+    #[test]
+    fn a_level_windows_has_just_read_is_shown() {
+        let now = 1_000_000 * S;
+        let (booted, connected) = (Some(now - 3600 * S), Some(now - 480 * S));
+        let mut seen = LinkSeen::default();
+        seen.saw(false, now);
+        for link_up in [None, Some(false), Some(true)] {
+            let seen = if link_up == Some(false) { seen } else { LinkSeen::default() };
+            assert_eq!(classic_level(link_up, connected, booted, seen, now), None, "{link_up:?}");
+        }
+        assert_eq!(classic_level(Some(false), Some(now - RECENT), booted, seen, now), Some(NoLevel::NoLink));
     }
 
     #[test]
@@ -621,13 +663,13 @@ mod tests {
         seen.saw(true, 130 * S);
         assert_eq!(seen, LinkSeen { down_at: Some(100 * S), up_since: Some(120 * S) });
         // Written before the link was last seen down: the previous connection's level.
-        assert_eq!(classic_level(Some(true), Some(90 * S), seen, 130 * S), Some(NoLevel::Waiting));
+        assert_eq!(classic_level(Some(true), Some(90 * S), None, seen, 130 * S), Some(NoLevel::Waiting));
         // The device reported after connecting.
-        assert_eq!(classic_level(Some(true), Some(101 * S), seen, 130 * S), None);
+        assert_eq!(classic_level(Some(true), Some(101 * S), None, seen, 130 * S), None);
         // A device that never reports again keeps its old level after a minute.
-        assert_eq!(classic_level(Some(true), Some(90 * S), seen, 120 * S + FRESH_WAIT), None);
+        assert_eq!(classic_level(Some(true), Some(90 * S), None, seen, 120 * S + FRESH_WAIT), None);
         // No time written: as before.
-        assert_eq!(classic_level(Some(true), None, seen, 130 * S), None);
+        assert_eq!(classic_level(Some(true), None, None, seen, 130 * S), None);
         // Down again: the wait starts over at the next connection.
         seen.saw(false, 200 * S);
         assert_eq!(seen, LinkSeen { down_at: Some(200 * S), up_since: None });
@@ -636,13 +678,13 @@ mod tests {
     #[test]
     fn a_current_level_wins_over_an_old_one() {
         let pick = |v: Vec<Found>| pick_level(v).map(|f| f.pct);
-        assert_eq!(pick(vec![found(2, true, Some(NoLevel::MicOff)), found(80, false, None)]), Some(80));
-        assert_eq!(pick(vec![found(80, false, None), found(2, true, Some(NoLevel::MicOff))]), Some(80));
+        assert_eq!(pick(vec![found(2, true, Some(NoLevel::NoLink)), found(80, false, None)]), Some(80));
+        assert_eq!(pick(vec![found(80, false, None), found(2, true, Some(NoLevel::NoLink))]), Some(80));
         // Both current: the connected node's, then the later one.
         assert_eq!(pick(vec![found(70, true, None), found(60, false, None)]), Some(70));
         assert_eq!(pick(vec![found(70, true, None), found(60, true, None)]), Some(60));
         // Only an old one: kept, marked (the device is listed with "?").
-        assert_eq!(pick_level(vec![found(2, true, Some(NoLevel::MicOff))]).and_then(|f| f.no_level), Some(NoLevel::MicOff));
+        assert_eq!(pick_level(vec![found(2, true, Some(NoLevel::NoLink))]).and_then(|f| f.no_level), Some(NoLevel::NoLink));
         assert!(pick_level(Vec::new()).is_none());
     }
 

@@ -1,7 +1,7 @@
 //! Sony headphones and earbuds over Bluetooth (WF-1000XM3 / XM4 / XM5, LinkBuds, WF-C…, WF-SP800N,
 //! WH-1000XM2 … XM6, WH-CH720N, ULT WEAR, WI-…): their own protocol on an RFCOMM service, the one
 //! Sony's Headphones Connect app uses. Windows only learns their level over the hands-free link; this
-//! reads it, for each bud and the case, also while the hands-free microphone is off.
+//! reads it, for each bud and the case, also while that link is down.
 //!
 //! Protocol from Gadgetbridge (AGPL-3.0, codeberg.org/Freeyourgadget/Gadgetbridge,
 //! service/devices/sony/headphones: Message.java, SonyHeadphonesProtocol.java,
