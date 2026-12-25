@@ -14,8 +14,8 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATEMASK_ALL, EDataFlow, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED, DEVICE_STATEMASK_ALL,
+    EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
@@ -130,19 +130,25 @@ pub fn snapshot(owners: &[Owner]) -> HashMap<String, DeviceAudio> {
     out
 }
 
-/// Whether each container's hands-free link is up, by container id (upper case, no braces): true
-/// when one of its microphones is active. Windows reads a classic Bluetooth device's battery level
-/// over that link (HFP) only; while it is down (the microphone not allowed, or the device connected
-/// for stereo only) the level Windows keeps is an old one. Containers without a microphone that
-/// Windows knows of are left out.
+/// Whether each container's hands-free link is up, by container id (upper case, no braces). Windows
+/// reads a classic Bluetooth device's battery level over that link (HFP) only; while it is down (the
+/// device connected for stereo only) the level Windows keeps is an old one.
+///
+/// The link is up when the hands-free output or microphone is active, and down when one of them is
+/// unplugged. An endpoint that is not allowed tells neither: "Fix Bluetooth sound quality" only
+/// hides the microphone, the link stays up and the level keeps coming. Containers nothing is known
+/// of are left out.
 pub fn hands_free_up() -> HashMap<String, bool> {
     hands_free_from(&with_com(|| unsafe { read_endpoints(false) }).unwrap_or_default())
 }
 
 fn hands_free_from(endpoints: &[Endpoint]) -> HashMap<String, bool> {
     let mut out = HashMap::new();
-    for e in endpoints.iter().filter(|e| !e.output && !e.container.is_empty() && e.state != DEVICE_STATE_NOTPRESENT.0) {
-        *out.entry(e.container.clone()).or_insert(false) |= e.state == DEVICE_STATE_ACTIVE.0;
+    let hands_free = |e: &&Endpoint| !e.container.is_empty() && (!e.output || e.parent.contains("BTHHFENUM"));
+    for e in endpoints.iter().filter(hands_free) {
+        if e.state == DEVICE_STATE_ACTIVE.0 || e.state == DEVICE_STATE_UNPLUGGED.0 {
+            *out.entry(e.container.clone()).or_insert(false) |= e.state == DEVICE_STATE_ACTIVE.0;
+        }
     }
     out
 }
@@ -344,18 +350,37 @@ mod tests {
     }
 
     #[test]
-    fn hands_free_is_up_while_a_microphone_is_active() {
-        let mic = |container: &str, state: u32| Endpoint { container: container.into(), state, ..Default::default() };
-        let stereo = Endpoint { output: true, ..mic("A", DEVICE_STATE_ACTIVE.0) };
+    fn the_hands_free_link_shows_in_its_output_too() {
+        let mic = |container: &str, state: DEVICE_STATE| Endpoint { container: container.into(), state: state.0, ..Default::default() };
+        let stereo = |container: &str| Endpoint {
+            output: true,
+            parent: "{1}.BTHENUM\\{0000110B-0000-1000-8000-00805F9B34FB}_LOCALMFG&005D\\A".into(),
+            ..mic(container, DEVICE_STATE_ACTIVE)
+        };
+        let output = |container: &str, state| Endpoint {
+            output: true,
+            parent: "{1}.BTHHFENUM\\BTHHFPAUDIO\\B&4032AB9&1&97".into(),
+            ..mic(container, state)
+        };
         let up = hands_free_from(&[
-            stereo,
-            mic("A", DEVICE_STATE_DISABLED.0), // the hands-free microphone not allowed: stereo only
-            mic("B", DEVICE_STATE_DISABLED.0),
-            mic("B", DEVICE_STATE_ACTIVE.0),
-            mic("C", DEVICE_STATE_NOTPRESENT.0), // only remembered: nothing known
-            mic("", DEVICE_STATE_ACTIVE.0),
+            // The real case: a speaker whose microphone GearBar does not allow, its level coming in.
+            stereo("SPEAKER"),
+            output("SPEAKER", DEVICE_STATE_ACTIVE),
+            mic("SPEAKER", DEVICE_STATE_DISABLED),
+            // Earbuds connected for stereo only.
+            stereo("STEREO"),
+            output("STEREO", DEVICE_STATE_UNPLUGGED),
+            mic("STEREO", DEVICE_STATE_DISABLED),
+            mic("MIC", DEVICE_STATE_ACTIVE),
+            // Both not allowed, or only remembered: nothing known.
+            stereo("HIDDEN"),
+            output("HIDDEN", DEVICE_STATE_DISABLED),
+            mic("HIDDEN", DEVICE_STATE_DISABLED),
+            mic("GONE", DEVICE_STATE_NOTPRESENT),
+            mic("", DEVICE_STATE_ACTIVE),
         ]);
-        assert_eq!(up, HashMap::from([("A".to_string(), false), ("B".to_string(), true)]));
+        let expected = [("SPEAKER", true), ("STEREO", false), ("MIC", true)];
+        assert_eq!(up, expected.map(|(container, up)| (container.to_string(), up)).into());
     }
 
     #[test]

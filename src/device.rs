@@ -161,9 +161,9 @@ pub struct DeviceStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoLevel {
     /// Windows reads this Bluetooth device's level over its hands-free link, and that link is
-    /// down (its microphone is not allowed, or it is connected for stereo only): the level Windows
-    /// keeps is an old one.
-    MicOff,
+    /// down (connected for stereo only, or its calls go to a phone): the level Windows keeps is an
+    /// old one.
+    NoLink,
     /// The hands-free link has just come up; the device's own report has not arrived yet.
     Waiting,
 }

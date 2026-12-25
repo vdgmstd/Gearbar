@@ -18,6 +18,9 @@ SHA256.txt
 /render/
 preview.png
 
+# ── Local dev scripts (build / checks / probes) and their output ────
+/.dev/
+
 # ── Private notes ───────────────────────────────────────────────────
 Roadmap.md
 
