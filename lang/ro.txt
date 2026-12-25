@@ -479,3 +479,5 @@ Downloading: {size} MB = Descărcare: {size} MB
 Checking the download... = Se verifică descărcarea…
 Installing. GearBar starts again in a moment. = Se instalează. GearBar repornește imediat.
 A new version is announced; it is installed when you agree. = O versiune nouă este anunțată și se instalează doar cu acordul dvs.
+Control the lighting = Controlează iluminarea
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Dezactivat: GearBar nu atinge luminile dispozitivelor și le ascunde din listă. Setările de iluminare se păstrează.

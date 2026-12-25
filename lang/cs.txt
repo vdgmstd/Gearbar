@@ -475,3 +475,5 @@ Downloading: {size} MB = Stahování: {size} MB
 Checking the download... = Kontrola staženého souboru…
 Installing. GearBar starts again in a moment. = Instalace. GearBar se za chvíli znovu spustí.
 A new version is announced; it is installed when you agree. = Na novou verzi upozorníme; nainstaluje se, až souhlasíte.
+Control the lighting = Ovládat osvětlení
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Vypnuto: GearBar nechá osvětlení vašich zařízení být a skryje ho ze seznamu zařízení. Vaše nastavení osvětlení zůstanou uložena.

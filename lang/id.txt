@@ -475,3 +475,5 @@ Downloading: {size} MB = Mengunduh: {size} MB
 Checking the download... = Memeriksa unduhan…
 Installing. GearBar starts again in a moment. = Memasang. GearBar akan mulai lagi sebentar lagi.
 A new version is announced; it is installed when you agree. = Versi baru diumumkan; dipasang setelah Anda setuju.
+Control the lighting = Kendalikan pencahayaan
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Nonaktif: GearBar membiarkan lampu perangkat Anda dan menyembunyikannya dari daftar perangkat. Pengaturan pencahayaan Anda tetap disimpan.

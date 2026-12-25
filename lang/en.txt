@@ -475,3 +475,5 @@ Downloading: {size} MB = Downloading: {size} MB
 Checking the download... = Checking the download...
 Installing. GearBar starts again in a moment. = Installing. GearBar starts again in a moment.
 A new version is announced; it is installed when you agree. = A new version is announced; it is installed when you agree.
+Control the lighting = Control the lighting
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept.

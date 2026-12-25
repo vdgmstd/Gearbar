@@ -475,3 +475,5 @@ Downloading: {size} MB = 다운로드 중: {size} MB
 Checking the download... = 다운로드 확인 중…
 Installing. GearBar starts again in a moment. = 설치 중입니다. GearBar가 곧 다시 시작됩니다.
 A new version is announced; it is installed when you agree. = 새 버전은 알림으로 알려 드리며, 동의하면 설치됩니다.
+Control the lighting = 조명 제어
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = 끄면 GearBar가 기기 조명을 건드리지 않고 기기 목록에서도 숨깁니다. 조명 설정은 유지됩니다.

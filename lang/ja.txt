@@ -475,3 +475,5 @@ Downloading: {size} MB = ダウンロード中: {size} MB
 Checking the download... = ダウンロードを確認しています…
 Installing. GearBar starts again in a moment. = インストール中です。GearBar はまもなく再起動します。
 A new version is announced; it is installed when you agree. = 新しいバージョンは通知され、同意したときにインストールされます。
+Control the lighting = ライティングを制御する
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = オフ: GearBar はデバイスのライトに触れず、デバイス一覧にも表示しません。ライティングの設定は保持されます。

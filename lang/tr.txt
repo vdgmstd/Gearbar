@@ -475,3 +475,5 @@ Downloading: {size} MB = İndiriliyor: {size} MB
 Checking the download... = İndirilen dosya denetleniyor…
 Installing. GearBar starts again in a moment. = Yükleniyor. GearBar birazdan yeniden başlayacak.
 A new version is announced; it is installed when you agree. = Yeni sürüm bildirilir; siz onaylayınca yüklenir.
+Control the lighting = Aydınlatmayı denetle
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Kapalı: GearBar cihazlarınızın ışıklarına dokunmaz ve onları cihaz listesinden gizler. Aydınlatma ayarlarınız saklanır.

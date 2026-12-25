@@ -475,3 +475,5 @@ Downloading: {size} MB = Download: {size} MB
 Checking the download... = Verifica del download…
 Installing. GearBar starts again in a moment. = Installazione. GearBar si riavvia tra un momento.
 A new version is announced; it is installed when you agree. = Una nuova versione viene annunciata; si installa quando acconsenti.
+Control the lighting = Controlla l’illuminazione
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Disattivato: GearBar non tocca le luci dei dispositivi e le nasconde dall’elenco. Le impostazioni di illuminazione vengono conservate.
