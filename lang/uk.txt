@@ -475,3 +475,5 @@ Downloading: {size} MB = Завантаження: {size} МБ
 Checking the download... = Перевірка завантаженого файлу…
 Installing. GearBar starts again in a moment. = Установлення. GearBar зараз запуститься знову.
 A new version is announced; it is installed when you agree. = Про нову версію прийде сповіщення; вона встановиться лише з вашої згоди.
+Control the lighting = Керувати освітленням
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Якщо вимкнути, GearBar не чіпає підсвічування пристроїв і прибирає його зі списку. Ваші налаштування освітлення зберігаються.

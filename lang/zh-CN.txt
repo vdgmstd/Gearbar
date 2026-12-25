@@ -475,3 +475,5 @@ Downloading: {size} MB = 正在下载：{size} MB
 Checking the download... = 正在校验下载的文件…
 Installing. GearBar starts again in a moment. = 正在安装。GearBar 马上会重新启动。
 A new version is announced; it is installed when you agree. = 有新版本时会通知你；经你同意后才会安装。
+Control the lighting = 控制灯光
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = 关闭后，GearBar 不会改动设备的灯光，并从设备列表中隐藏。您的灯光设置会保留。

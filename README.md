@@ -131,6 +131,9 @@ a keyboard with a light under each key flare up as you type. Every scene has a s
 GearBar draws them, so they move only while it runs; when it closes, one of their colours stays. They work on Razer devices and on everything with Windows
 Dynamic Lighting. A maker's program that lights the same device, such as Razer Synapse, can interfere.
 
+Would you rather leave the lights to another program? Switch off *Settings → Lighting → Control the lighting*: GearBar then
+neither looks for lights nor touches them, and the section disappears. What you chose is back when you switch it on again.
+
 *Disconnected devices* keeps the last known level of devices that are switched off.
 
 <br clear="right">
@@ -145,6 +148,7 @@ Dynamic Lighting. A maker's program that lights the same device, such as Razer S
 | **Appearance** | Light / dark mode · language (*Automatic* follows Windows) |
 | **Notifications** | Low-battery threshold: 5 / 10 / 15 / 20 / 25 % |
 | **Bluetooth** | *Fix Bluetooth sound quality* |
+| **Lighting** | *Control the lighting*: off, GearBar leaves all lights alone |
 | **Backup** | Save a copy · restore from a copy · folder with the automatic copies |
 | **System** | Start with Windows · updates (check by itself, check now) · *Copy device report* · exit |
 
@@ -277,7 +281,8 @@ Versions up to 1.4.7 do not update themselves: install the next one by hand once
 | The level is shown as `–` | Some devices only report while they are awake: move the mouse or press a key. A few receivers answer only after a few seconds. |
 | The widget disappeared | The taskbar may be full: GearBar shows its icons in the notification area until there is room. Move the widget to the other side of the tray in *Settings → Taskbar*. |
 | Bluetooth headphones sound bad | Turn on *Settings → Bluetooth → Fix Bluetooth sound quality*. |
-| A light changes back by itself | A vendor app (Synapse, Armoury Crate, G HUB...) paints over it. Turn off its lighting or close it. |
+| A light changes back by itself | A vendor app (Synapse, Armoury Crate, G HUB...) paints over it. Turn off its lighting or close it, or leave the lights to it: *Settings → Lighting*. |
+| A Razer light flashes green | Synapse shows its own effect each time the device wakes up. Set the same colour there as in GearBar, or close Synapse. |
 | Vendor apps | GearBar runs next to G HUB, Synapse, SteelSeries GG and others, and reads G HUB and GG directly when they are running. Next to Synapse some Razer headsets answer only after a few seconds. |
 
 ## Privacy

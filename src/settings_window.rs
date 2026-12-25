@@ -39,6 +39,8 @@ const GLYPH_APPEARANCE: char = '\u{E790}';
 const GLYPH_NOTIFICATIONS: char = '\u{EA8F}';
 const GLYPH_SYSTEM: char = '\u{E770}';
 const GLYPH_BLUETOOTH: char = '\u{E702}';
+/// The light bulb of the flyout's "Lighting" section.
+const GLYPH_LIGHTING: char = '\u{EA80}';
 const GLYPH_BACKUP: char = '\u{E777}';
 /// A row with a hint: padding above and below, the label's line, then the hint's lines.
 const HINT_PAD: i32 = 12;
@@ -183,6 +185,12 @@ fn groups(state: &SettingsState) -> Vec<Group> {
         )),
     }];
 
+    let lighting = vec![Row {
+        label: tr("Control the lighting"),
+        control: Control::Toggle(state.lighting, Action::ToggleLightingControl),
+        hint: Some(tr("Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept.")),
+    }];
+
     let idle = state.backup && !state.busy;
     let backup = vec![
         Row {
@@ -218,6 +226,7 @@ fn groups(state: &SettingsState) -> Vec<Group> {
         Group { glyph: GLYPH_APPEARANCE, title: tr("Appearance"), rows: appearance },
         Group { glyph: GLYPH_NOTIFICATIONS, title: tr("Notifications"), rows: notifications },
         Group { glyph: GLYPH_BLUETOOTH, title: tr("Bluetooth"), rows: sound },
+        Group { glyph: GLYPH_LIGHTING, title: tr("Lighting"), rows: lighting },
         Group { glyph: GLYPH_BACKUP, title: tr("Backup"), rows: backup },
         Group { glyph: GLYPH_SYSTEM, title: tr("System"), rows: system },
     ]
@@ -758,6 +767,7 @@ mod tests {
             lights_open: true,
             expanded: Default::default(),
             bt_sound_fix: true,
+            lighting: true,
             update_check: true,
             backup: true,
         };

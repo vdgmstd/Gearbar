@@ -94,6 +94,9 @@ pub struct Preferences {
     pub mic_allowed: BTreeSet<String>,
     /// Microphones the fix turned off; allowed again when the fix is switched off.
     pub mic_blocked: BTreeSet<String>,
+    /// Control the lights of devices. Off: none is looked for or touched, and the flyout has no
+    /// "Lighting" section; the looks chosen are kept. Default on.
+    pub lighting: bool,
     /// The looks chosen for lights: most devices forget theirs without power.
     pub lights: Looks,
     /// Look for a new release by itself and announce it (it is installed when the user agrees).
@@ -184,6 +187,7 @@ impl Preferences {
             bt_sound_fix: json["bt_sound_fix"].as_bool().unwrap_or(false),
             mic_allowed: json["mic_allowed"].as_array().map(|items| strings(items)).unwrap_or_default(),
             mic_blocked: json["mic_blocked"].as_array().map(|items| strings(items)).unwrap_or_default(),
+            lighting: json["lighting"].as_bool().unwrap_or(true),
             lights: json["lights"]
                 .as_object()
                 .map(|obj| obj.iter().filter_map(|(key, look)| Some((key.clone(), Look::from_json(look)?))).collect())
@@ -218,6 +222,7 @@ impl Preferences {
             "bt_sound_fix": self.bt_sound_fix,
             "mic_allowed": self.mic_allowed,
             "mic_blocked": self.mic_blocked,
+            "lighting": self.lighting,
             "lights": self.lights.iter().map(|(key, look)| (key.clone(), look.to_json())).collect::<Map<_, _>>(),
             "update_check": self.update_check,
         })
@@ -536,6 +541,8 @@ mod tests {
         preferences.set_custom_icon("mouse:1", Some("xbox"));
         preferences.strip_style = crate::strip::STYLE_BOTH;
         preferences.lights.insert("light:1".into(), Look::UNTOUCHED);
+        assert!(preferences.lighting, "on unless switched off");
+        preferences.lighting = false;
         let json = preferences.to_json();
         assert_ne!(json, defaults);
         assert_eq!(Preferences::from_json(&json).to_json(), json);

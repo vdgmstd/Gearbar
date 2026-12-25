@@ -475,3 +475,5 @@ Downloading: {size} MB = Letöltés: {size} MB
 Checking the download... = A letöltés ellenőrzése…
 Installing. GearBar starts again in a moment. = Telepítés. A GearBar mindjárt újraindul.
 A new version is announced; it is installed when you agree. = Az új verzióról értesítést kap; csak az ön jóváhagyásával települ.
+Control the lighting = Világítás vezérlése
+Off: GearBar leaves the lights of your devices alone and hides them from the device list. Your looks are kept. = Kikapcsolva: a GearBar nem nyúl az eszközök világításához, és elrejti az eszközlistából. A világítási beállítások megmaradnak.
