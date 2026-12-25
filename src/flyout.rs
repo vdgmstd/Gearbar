@@ -1079,7 +1079,7 @@ fn status_line(reading: &DeviceStatus, low: bool) -> String {
 /// Why a connected device shows "?" instead of its level.
 pub fn no_level_text(why: gearbar::device::NoLevel) -> String {
     match why {
-        gearbar::device::NoLevel::MicOff => tr("Level unknown: microphone is off"),
+        gearbar::device::NoLevel::NoLink => tr("Level unknown: no hands-free connection"),
         gearbar::device::NoLevel::Waiting => tr("waiting for battery level"),
     }
 }
