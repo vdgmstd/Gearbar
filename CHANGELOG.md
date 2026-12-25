@@ -7,6 +7,15 @@ matching GitHub release.
 
 ## [Unreleased]
 
+## [1.7.8] - 2026-12-25
+
+Lighting can be left to other programs.
+
+### Added
+
+- *Settings → Lighting → Control the lighting*: switched off, GearBar neither looks for lights nor touches them, and
+  the *Lighting* section leaves the device list. The looks you chose are kept and shown again when you switch it on.
+
 ## [1.7.7] - 2026-12-25
 
 Bluetooth speakers and headsets show their level again.
@@ -140,7 +149,8 @@ First public release of GearBar on GitHub: wireless device batteries right on th
 - README in English and Russian with screenshots and the device coverage table.
 - GPL-3.0-or-later `LICENSE` and a `NOTICE` crediting the author and the protocol references.
 
-[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.7...develop
+[Unreleased]: https://github.com/vdgmstd/Gearbar/compare/v1.7.8...develop
+[1.7.8]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.8
 [1.7.7]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.7
 [1.7.6]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.6
 [1.7.5]: https://github.com/vdgmstd/Gearbar/releases/tag/v1.7.5
